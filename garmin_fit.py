@@ -20,7 +20,7 @@ import zipfile
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-ANALYSIS_VERSION = 1
+ANALYSIS_VERSION = 2
 _MAX_GAP_S = 10          # longer gaps between records = pause, not filled
 _MAX_SPAN_S = 72 * 3600  # refuse files whose timestamps span more than this
 # ANT+ device-type numbers, for old head units that write only the number.
@@ -175,6 +175,24 @@ def _build_series(records: list[dict[str, Any]]) -> tuple[datetime | None, dict[
     return t0, series
 
 
+def _single_side(s: dict[str, list[float | None]]) -> str | None:
+    """Detect a meter that sends pedalling data for one leg only.
+
+    Such a meter writes a constant 0 for the other leg's torque
+    effectiveness and pedal smoothness. Those zeros are not measurements:
+    they are blanked here, and the side that does report is returned.
+    """
+    side = None
+    for dead, live, name in (("left", "right", "right"), ("right", "left", "left")):
+        dead_vals = [v for k in ("te_", "ps_") for v in s[k + dead] if v is not None]
+        live_vals = [v for k in ("te_", "ps_") for v in s[k + live] if v is not None]
+        if dead_vals and live_vals and max(dead_vals) == 0 and max(live_vals) > 0:
+            s["te_" + dead] = [None] * len(s["te_" + dead])
+            s["ps_" + dead] = [None] * len(s["ps_" + dead])
+            side = name
+    return side
+
+
 def _vals(arr: list[float | None], a: int, b: int) -> list[float]:
     return [v for v in arr[a:b] if v is not None]
 
@@ -311,9 +329,12 @@ def _fill_from_records(row: dict[str, Any], seg: dict[str, Any]) -> list[str]:
 
 def _devices(msgs: list[dict[str, Any]]) -> dict[str, Any]:
     merged: dict[str, dict[str, Any]] = {}
+    first_voltage: dict[str, float] = {}
     for m in msgs:
         key = str(m.get("device_index"))
         slot = merged.setdefault(key, {})
+        if _is_num(m.get("battery_voltage")):
+            first_voltage.setdefault(key, float(m["battery_voltage"]))
         for k, v in m.items():
             if v is not None and k != "timestamp":
                 slot[k] = v          # later messages win: battery state at the end of the ride
@@ -328,16 +349,28 @@ def _devices(msgs: list[dict[str, Any]]) -> dict[str, Any]:
                 source = "antplus"
         product = d.get("product_name") or d.get("garmin_product") or d.get("favero_product") or d.get("product")
         op = d.get("cum_operating_time")
+        if kind is None and source == "ant" and d.get("manufacturer") in ("shimano", "sram", "campagnolo_srl"):
+            kind = "electronic_shifting"
+        # Newer Edges store the full ANT channel id in (undocumented) field 24:
+        # bits 0-15 device number, 16-23 device type, 28-31 the number's high bits.
+        ant_number = d.get("ant_device_number")
+        composite = d.get(24)
+        if ant_number is None and _is_num(composite) and _is_num(raw_type) \
+                and (int(composite) >> 16) & 0xFF == int(raw_type):
+            ant_number = (int(composite) & 0xFFFF) | (((int(composite) >> 28) & 0xF) << 16)
+        v_end, v_start = d.get("battery_voltage"), first_voltage.get(key)
         entry = {
             "type": (kind if not _is_num(kind) else f"type_{int(kind)}") if kind is not None else None,
             "manufacturer": d.get("manufacturer") if d.get("manufacturer") not in (0, "0") else None,
             "product": product if product not in (0, "0") else None,
             "serial_number": d.get("serial_number"),
-            "ant_device_number": d.get("ant_device_number"),
+            "ant_device_number": ant_number,
             "connection": source,
             "software_version": d.get("software_version") or None,
+            "hardware_version": d.get("hardware_version"),
             "battery_status": d.get("battery_status"),
-            "battery_voltage_v": _r(d.get("battery_voltage"), 2),
+            "battery_voltage_start_v": _r(v_start, 2) if _is_num(v_end) and v_start != v_end else None,
+            "battery_voltage_v": _r(v_end, 2),
             "battery_level_pct": _r(d.get("battery_level")),
             "operating_time_h": _r(op / 3600, 1) if _is_num(op) else None,
         }
@@ -378,6 +411,33 @@ def _bands(s: dict[str, list[float | None]], key: str, bounds: tuple[int, ...], 
             label = f"{lo}-{hi}{unit}" if hi is not None else f">{lo}{unit}"
             rows.append({"band": label, "time_min": _r(secs / 60, 1), "left_pct": _r(num / den, 1)})
     return rows
+
+
+# Assumptions for estimating climbing power from speed and gradient.
+_BIKE_AND_KIT_KG = 9.0
+_CRR, _CDA_M2, _AIR_KG_M3, _DRIVETRAIN = 0.005, 0.40, 1.2, 0.975
+
+
+def _climb_estimate(row: dict[str, Any], rider_kg: float | None) -> dict[str, Any] | None:
+    """Power needed to ride a climb, from physics: weight x climbing rate,
+    plus rolling and air resistance. On gradients over ~4 % gravity is most
+    of it, so the result is good to about +/-7 % (bike weight, wind,
+    drafting) without using the power meter at all."""
+    t, dist, up = row.get("timer_s"), row.get("distance_km"), row.get("ascent_m")
+    if not (rider_kg and _is_num(t) and _is_num(dist) and _is_num(up)) or t < 300 or up < 80 or dist <= 0:
+        return None
+    grade = up / (dist * 1000)
+    if grade < 0.035 or (row.get("descent_m") or 0) > up * 0.1:
+        return None
+    mass = rider_kg + _BIKE_AND_KIT_KG
+    v = dist * 1000 / t
+    watts = (mass * 9.81 * up / t + _CRR * mass * 9.81 * v + 0.5 * _AIR_KG_M3 * _CDA_M2 * v ** 3) / _DRIVETRAIN
+    out = {"lap": row.get("lap"), "distance_km": dist, "ascent_m": up, "grade_pct": _r(grade * 100, 1),
+           "timer_s": t, "vam_m_per_h": _r(up / t * 3600), "avg_hr_bpm": row.get("avg_hr_bpm"),
+           "meter_avg_power_w": row.get("avg_power_w"), "est_power_from_climbing_w": _r(watts)}
+    if _is_num(row.get("avg_power_w")):
+        out["meter_vs_estimate_pct"] = _r((row["avg_power_w"] / watts - 1) * 100, 1)
+    return out
 
 
 def _parse_windows(spec: str) -> list[tuple[int, int]]:
@@ -423,6 +483,7 @@ def analyze(
     n = len(s["power"])
     if t0 is None or n == 0:
         return {"error": "the FIT file has no record messages"}
+    single_side = _single_side(s)
 
     # Local time: FIT stores UTC; the activity message carries the local clock.
     if utc_offset_s is None:
@@ -524,10 +585,16 @@ def analyze(
         raw = [r.get("left_right_balance") for r in records[:2000] if r.get("left_right_balance") is not None]
         out["balance"] = {
             "left_pct": None,
-            "note": "no usable left/right balance in the records (single-sided meter, "
-                    "trainer, or side flag not set)",
+            "pedalling_data_from": f"{single_side} side only" if single_side else None,
+            "note": ("the meter sent NO left/right balance, and torque effectiveness / pedal "
+                     f"smoothness only for the {single_side} side (the other side is a constant 0). "
+                     "That is how a single-sided meter reports: one leg measured, then doubled. "
+                     "For a dual-sided meter it points to the other side not being linked or not "
+                     "transmitting; check it in the manufacturer's app.") if single_side else
+                    "no left/right balance in the records (single-sided meter or trainer)",
             "raw_sample": raw[:8] or None,
         }
+        out["balance"] = {k: v for k, v in out["balance"].items() if v is not None}
 
     # --- Laps --------------------------------------------------------------
     lap_msgs = messages.get("lap_mesgs") or []
@@ -546,6 +613,35 @@ def analyze(
             rows.append({k: v for k, v in row.items() if v is not None})
         out["lap_count"] = len(rows)
         out["laps"] = rows[:80]
+        climbs = [c for c in (_climb_estimate(r, weight) for r in rows) if c]
+        if climbs:
+            groups: list[list[dict[str, Any]]] = []
+            for c in climbs:
+                for grp in groups:
+                    ref = grp[0]
+                    if abs(c["distance_km"] / ref["distance_km"] - 1) <= 0.04 and abs(c["ascent_m"] / ref["ascent_m"] - 1) <= 0.06:
+                        grp.append(c)
+                        break
+                else:
+                    groups.append([c])
+            repeats = []
+            for grp in groups:
+                watts = [c["meter_avg_power_w"] for c in grp if _is_num(c.get("meter_avg_power_w"))]
+                if len(grp) > 1 and len(watts) > 1:
+                    repeats.append({
+                        "laps": [c["lap"] for c in grp],
+                        "timer_s": [c["timer_s"] for c in grp],
+                        "avg_hr_bpm": [c.get("avg_hr_bpm") for c in grp],
+                        "meter_avg_power_w": watts,
+                        "meter_spread_pct": _r((max(watts) / min(watts) - 1) * 100, 1),
+                        "time_spread_pct": _r((max(c["timer_s"] for c in grp) / min(c["timer_s"] for c in grp) - 1) * 100, 1),
+                    })
+            out["climbs"] = {
+                "assumptions": f"rider {weight:g} kg (device setting) + {_BIKE_AND_KIT_KG:g} kg bike and kit, "
+                               f"Crr {_CRR}, CdA {_CDA_M2} m2, no wind; estimate good to about +/-7 %",
+                "laps": climbs,
+                "same_climb_repeated": repeats or None,
+            }
     else:
         out["lap_count"] = len(lap_msgs)
 

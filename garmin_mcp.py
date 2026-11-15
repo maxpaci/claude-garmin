@@ -303,23 +303,18 @@ def _bucket(type_key: str | None) -> str | None:
     return "other"
 
 
-_TRAINING_STATUS_BY_CODE = {
-    0: "no_status", 1: "detraining", 2: "recovery", 3: "maintaining", 4: "productive",
-    5: "peaking", 6: "overreaching", 7: "unproductive", 8: "strained",
-}
-
-
 def _training_status_label(code: Any, feedback: Any) -> str | None:
     """Readable training status.
 
-    Garmin's feedback phrase ("STRAINED_1", "PRODUCTIVE_3") names the status
-    reliably, so it wins over the numeric code table.
+    Garmin's feedback phrase ("STRAINED_1", "UNPRODUCTIVE_5") names the
+    status. The numeric code is not a stable enum (the same account showed
+    8 for strained and 2 for unproductive), so it is never translated.
     """
     if isinstance(feedback, str) and feedback:
         head, _, tail = feedback.rpartition("_")
         return (head if head and tail.isdigit() else feedback).lower()
     if isinstance(code, int) and not isinstance(code, bool):
-        return _TRAINING_STATUS_BY_CODE.get(code, f"code_{code}")
+        return f"code_{code}"
     return None
 
 
@@ -1949,8 +1944,10 @@ def get_gear() -> dict[str, Any]:
     client = _get_client()
     gear_list: list[dict[str, Any]] = []
     for g in _gear_items(client):
-        stats_raw = _gear_call(client.get_gear_stats, g["uuid"]) if g.get("uuid") else None
-        total_m = total_activities = None
+        total_m, total_activities = g.get("distance_m"), g.get("activities")
+        stats_raw = None
+        if total_m is None and g.get("uuid"):          # legacy list: ask per gear
+            stats_raw = _gear_call(client.get_gear_stats, g["uuid"])
         if isinstance(stats_raw, dict):
             total_m = stats_raw.get("totalDistance") or stats_raw.get("distance")
             total_activities = stats_raw.get("totalActivities") or stats_raw.get("activities")
@@ -1960,8 +1957,9 @@ def get_gear() -> dict[str, Any]:
             "uuid": g.get("uuid"),
             "total_km": _round(total_m / 1000, 1) if isinstance(total_m, (int, float)) else None,
             "total_activities": int(total_activities) if isinstance(total_activities, (int, float)) else None,
+            "total_hours": g.get("hours"),
             "status": g.get("status"),
-            "date_begin": g.get("date_begin"),
+            "first_use_date": g.get("date_begin"),
         })
 
     return {
@@ -2445,6 +2443,15 @@ def _sync_history(full: bool = False) -> dict[str, Any]:
                 name = by_activity.get(int(aid))
                 if name:
                     rec["gear"] = name
+            # Recent rides the gear lists did not cover: ask per activity (bounded).
+            recent = (date.today() - timedelta(days=60)).isoformat()
+            missing = [r for r in cached.values()
+                       if r.get("sport") == "bike" and not r.get("gear") and r.get("date", "") >= recent]
+            for rec in sorted(missing, key=lambda r: r["date"], reverse=True)[:25]:
+                names = _activity_gear_names(client, rec["activity_id"])
+                if names:
+                    rec["gear"] = ", ".join(names)
+                time.sleep(0.2)
         except Exception as e:      # gear is a bonus: never fail the sync for it
             if type(e).__name__ in _FATAL_ERROR_NAMES:
                 raise
@@ -3491,7 +3498,8 @@ _gear_cache: dict[str, Any] = {"at": 0.0, "items": []}
 def _gear_name(g: dict[str, Any]) -> str | None:
     name = g.get("displayName") or g.get("customMakeModel") or g.get("name")
     if not name:
-        name = " ".join(str(x) for x in (g.get("gearMakeName"), g.get("gearModelName")) if x) or None
+        parts = (g.get("brand") or g.get("gearMakeName"), g.get("model") or g.get("gearModelName"))
+        name = " ".join(str(x) for x in parts if x) or None
     return name
 
 
@@ -3529,7 +3537,11 @@ def _gear_items(client: Any, max_age_s: int = 3600) -> list[dict[str, Any]]:
         "name": _gear_name(g),
         "type": g.get("gearTypeName") or g.get("gearType") or g.get("type"),
         "status": g.get("gearStatusName") or g.get("status"),
-        "date_begin": (g.get("dateBegin") or g.get("beginDate") or "")[:10] or None,
+        "date_begin": (g.get("firstUseDate") or g.get("dateBegin") or g.get("beginDate") or "")[:10] or None,
+        "distance_m": g.get("distanceUsedMeters"),
+        "activities": g.get("numActivitiesLinked"),
+        "hours": _round(g["durationUsedSeconds"] / 3600, 1)
+        if isinstance(g.get("durationUsedSeconds"), (int, float)) else None,
     } for uuid, g in found.items()]
     _gear_cache.update(at=time.time(), items=items)
     return items
@@ -3641,6 +3653,10 @@ def get_ride_fit(
     The FIT file the head unit recorded holds far more than Garmin Connect's
     summary. This tool downloads it once (then works from the local copy)
     and returns, every value with its unit in the name:
+      - climbs: for every climbing lap, the power PHYSICS says the climb
+        needed (weight x climbing rate + rolling and air resistance) next
+        to what the meter read, and laps of the same climb side by side -
+        a check of the power meter that does not use the power meter
       - session: time, distance, ascent, avg/NP/max power, work (kJ), TSS,
         IF, HR, cadence, temperature (avg/min/max), LEFT/RIGHT BALANCE,
         torque effectiveness and pedal smoothness per leg, time standing,
@@ -4137,7 +4153,8 @@ def inspect_raw(source: str, activity_id: int = 0, day: str = "", path: str = ""
       activity, activity_splits, activity_details, activity_gear,
       activity_list (latest 3), gear_list, sleep, hrv, readiness,
       training_status, user_summary, body_battery, weigh_ins,
-      user_profile, devices, fit (decoded FIT messages of an activity).
+      user_profile, devices, gear_activities, fit (decoded FIT messages
+      of an activity).
     `path` drills into the payload with dots (e.g. "summaryDTO", or for
     fit a message name such as "event", "device_info", "lap", "22").
     Not for everyday analysis.
@@ -4161,6 +4178,10 @@ def inspect_raw(source: str, activity_id: int = 0, day: str = "", path: str = ""
         "weigh_ins": lambda: client.get_weigh_ins(week_ago, day),
         "user_profile": lambda: client.get_user_profile(),
         "devices": lambda: client.get_devices(),
+        "gear_activities": lambda: [
+            {"gear": g["name"], "uuid": g["uuid"],
+             "activities": _gear_call(client.get_gear_activities, g["uuid"], 5)}
+            for g in _gear_items(client) if g.get("type") in ("BIKE", "Bike", "bike")][:3],
         "fit": lambda: _load_fit(activity_id)[0],
     }
     key = source.strip().lower()
