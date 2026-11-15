@@ -1035,8 +1035,12 @@ PR_TYPE_LABELS: dict[int, dict[str, str]] = {
     6:  {"sport": "run",     "label": "Marathon best time",      "unit": "seconds"},
     7:  {"sport": "run",     "label": "Longest run",             "unit": "meters"},
     8:  {"sport": "bike",    "label": "Longest ride",            "unit": "meters"},
-    9:  {"sport": "bike",    "label": "Best 20-min power",       "unit": "watts"},
-    10: {"sport": "bike",    "label": "Best 1-hour power",       "unit": "watts"},
+    # 9-11 checked against real data: 9 matched the ride with the most climbing
+    # (2329 m), 10 the best 20-minute power in the activity history (237 W).
+    9:  {"sport": "bike",    "label": "Most elevation gain in a ride", "unit": "elevation_m"},
+    10: {"sport": "bike",    "label": "Best 20-min power",       "unit": "watts"},
+    11: {"sport": "bike",    "label": "40K best time",           "unit": "seconds"},
+    14: {"sport": "general", "label": "Most steps in a month",   "unit": "steps"},
     12: {"sport": "general", "label": "Most steps in a day",     "unit": "steps"},
     13: {"sport": "general", "label": "Most steps in a week",    "unit": "steps"},
 }
@@ -1052,6 +1056,8 @@ def _format_pr_value(value: Any, unit: str) -> str | None:
         return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes}:{secs:02d}"
     if unit == "meters":
         return f"{value / 1000:.2f} km"
+    if unit == "elevation_m":
+        return f"{int(value)} m"
     if unit == "watts":
         return f"{int(value)} W"
     if unit == "steps":
