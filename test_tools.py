@@ -46,15 +46,18 @@ TOOLS = {
     "power_curve":   ("get_power_curve",      garmin_mcp.get_power_curve,      (90,)),
     "performance":   ("get_performance_trend", garmin_mcp.get_performance_trend, (26,)),
     "history":       ("sync_activity_history", garmin_mcp.sync_activity_history, ()),
+    "sleep":         ("get_sleep_night",      garmin_mcp.get_sleep_night,      ()),
+    "recovery_days": ("get_recovery_history", garmin_mcp.get_recovery_history, (14,)),
+    "weight":        ("get_weight_history",   garmin_mcp.get_weight_history,   (180,)),
 }
 
 
 def main() -> int:
     filt = sys.argv[1] if len(sys.argv) > 1 else None
 
-    if filt and filt not in TOOLS and filt not in ("dynamics", "trace"):
+    if filt and filt not in TOOLS and filt not in ("dynamics", "trace", "fit"):
         print(f"Unknown tool: {filt}")
-        print(f"Available: {', '.join(TOOLS.keys())}, dynamics, trace")
+        print(f"Available: {', '.join(TOOLS.keys())}, dynamics, trace, fit")
         return 1
 
     last_activity_id = None
@@ -78,6 +81,13 @@ def main() -> int:
             _run("get_ride_trace", garmin_mcp.get_ride_trace, bike["activity_id"])
         else:
             print("\n  [skipping get_ride_trace: no bike activity in the last 30 days]")
+
+    # get_ride_fit needs an activity_id too: latest bike activity.
+    if not filt or filt == "fit":
+        acts = garmin_mcp.get_activities(30).get("activities", [])
+        bike = next((a for a in acts if a.get("sport") == "bike"), None)
+        if bike:
+            _run("get_ride_fit", garmin_mcp.get_ride_fit, bike["activity_id"])
 
     # get_running_dynamics needs an activity_id; use the latest run we saw.
     if (not filt or filt == "dynamics") and last_activity_id:

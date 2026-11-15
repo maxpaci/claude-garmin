@@ -73,6 +73,8 @@ _TOKEN_CACHE_FILES = ("garmin_tokens.json", "oauth1_token.json", "oauth2_token.j
 # authentication. Matched by name to avoid eager-importing garminconnect
 # at module top (keeps server startup light).
 _AUTH_ERROR_NAMES = {"GarminConnectAuthenticationError"}
+# Errors a tool must not swallow: the session is unusable or Garmin is throttling.
+_FATAL_ERROR_NAMES = {"GarminConnectAuthenticationError", "GarminConnectTooManyRequestsError"}
 
 
 def _token_cache_present() -> bool:
@@ -301,6 +303,43 @@ def _bucket(type_key: str | None) -> str | None:
     return "other"
 
 
+_TRAINING_STATUS_BY_CODE = {
+    0: "no_status", 1: "detraining", 2: "recovery", 3: "maintaining", 4: "productive",
+    5: "peaking", 6: "overreaching", 7: "unproductive", 8: "strained",
+}
+
+
+def _training_status_label(code: Any, feedback: Any) -> str | None:
+    """Readable training status.
+
+    Garmin's feedback phrase ("STRAINED_1", "PRODUCTIVE_3") names the status
+    reliably, so it wins over the numeric code table.
+    """
+    if isinstance(feedback, str) and feedback:
+        head, _, tail = feedback.rpartition("_")
+        return (head if head and tail.isdigit() else feedback).lower()
+    if isinstance(code, int) and not isinstance(code, bool):
+        return _TRAINING_STATUS_BY_CODE.get(code, f"code_{code}")
+    return None
+
+
+def _minutes_to_hours(v: Any) -> float | None:
+    return _round(v / 60, 1) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def _body_battery_levels(day: dict[str, Any]) -> list[int]:
+    """Body battery readings of one day from Garmin's positional value array."""
+    idx = 1
+    for desc in day.get("bodyBatteryValueDescriptorDTOList") or []:
+        if isinstance(desc, dict) and desc.get("bodyBatteryValueDescriptorKey") == "bodyBatteryLevel":
+            idx = desc.get("bodyBatteryValueDescriptorIndex", idx)
+    levels = []
+    for row in day.get("bodyBatteryValuesArray") or []:
+        if isinstance(row, (list, tuple)) and len(row) > idx and isinstance(row[idx], (int, float)):
+            levels.append(int(row[idx]))
+    return levels
+
+
 # ---------------------------------------------------------------------------
 # Tool 1: get_recovery
 # ---------------------------------------------------------------------------
@@ -310,13 +349,18 @@ def get_recovery() -> dict[str, Any]:
     """Current recovery state and how ready you are to train hard.
 
     Returns:
-      - training_readiness: score 0-100, level, estimated recovery time
-      - hrv: 7-day average, status, daily values
-      - sleep: 7-day average hours and score
-      - body_battery_today: charged/drained, end-of-day level
-      - resting_heart_rate_bpm
-      - training_status: productive / maintaining / recovery / detraining
-                         / overreaching / unproductive
+      - training_readiness: score 0-100, level, recovery_time_h (hours),
+        the weight of each factor
+      - hrv: 7-day average, status, Garmin's personal baseline band
+        (balanced_low_ms .. balanced_upper_ms) and daily values, each
+        flagged night_within_baseline
+      - sleep: 7-day average hours and score (one night in detail:
+        get_sleep_night)
+      - body_battery_today: charged / drained / highest / lowest / current
+      - resting_heart_rate_bpm (today) and its 7-day average
+      - training_status: status as a word (productive, maintaining,
+        recovery, detraining, overreaching, unproductive, strained,
+        peaking) plus Garmin's raw codes
 
     Call this when deciding intensity for today, when the user asks how
     they're recovering, or before suggesting a hard workout.
@@ -331,7 +375,8 @@ def get_recovery() -> dict[str, Any]:
         f_hrv = {d: ex.submit(_safe, lambda dd=d: client.get_hrv_data(dd)) for d in week_dates}
         f_sleep = {d: ex.submit(_safe, lambda dd=d: client.get_sleep_data(dd)) for d in week_dates}
         f_bb = ex.submit(_safe, lambda: client.get_body_battery(week_dates[-1], today))
-        f_rhr = ex.submit(_safe, lambda: client.get_resting_heart_rate(today))
+        f_rhr = ex.submit(_safe, lambda: client.get_rhr_day(today))
+        f_summary = ex.submit(_safe, lambda: client.get_user_summary(today))
 
         readiness_raw = f_readiness.result()
         status_raw = f_status.result()
@@ -339,6 +384,9 @@ def get_recovery() -> dict[str, Any]:
         sleep_raw = {d: f.result() for d, f in f_sleep.items()}
         body_battery_raw = f_bb.result()
         rhr_raw = f_rhr.result()
+        summary_raw = f_summary.result()
+    if not isinstance(summary_raw, dict):
+        summary_raw = {}
 
     # --- Training readiness ---
     readiness: dict[str, Any] | None = None
@@ -353,9 +401,18 @@ def get_recovery() -> dict[str, Any]:
             "level": item.get("level"),
             "feedback_short": item.get("feedbackShort"),
             "feedback_long": item.get("feedbackLong"),
-            "recovery_time_hours": item.get("recoveryTime"),
+            # Garmin sends recoveryTime in MINUTES (3609 = 60.2 h).
+            "recovery_time_h": _minutes_to_hours(item.get("recoveryTime")),
             "sleep_score": item.get("sleepScore"),
-            "hrv_weekly_avg": item.get("hrvWeeklyAverage"),
+            "hrv_weekly_avg_ms": item.get("hrvWeeklyAverage"),
+            "acute_load": item.get("acuteLoad"),
+            "factors_pct": {k: v for k, v in {
+                "sleep": item.get("sleepScoreFactorPercent"),
+                "recovery_time": item.get("recoveryTimeFactorPercent"),
+                "acwr": item.get("acwrFactorPercent"),
+                "hrv": item.get("hrvFactorPercent"),
+                "stress_history": item.get("stressHistoryFactorPercent"),
+            }.items() if v is not None} or None,
         }
 
     # --- HRV: daily values and 7-day average ---
@@ -368,15 +425,31 @@ def get_recovery() -> dict[str, Any]:
         last_night = summary.get("lastNightAvg")
         if last_night is None and summary.get("weeklyAvg") is None:
             continue
+        baseline = summary.get("baseline") if isinstance(summary.get("baseline"), dict) else {}
+        low, upper = baseline.get("balancedLow"), baseline.get("balancedUpper")
         hrv_daily.append({
             "date": d,
             "last_night_avg_ms": last_night,
+            "last_night_5min_high_ms": summary.get("lastNight5MinHigh"),
             "weekly_avg_ms": summary.get("weeklyAvg"),
             "status": summary.get("status"),
+            # Garmin's personal "balanced" band: the reference for go / no-go.
+            "baseline_balanced_low_ms": low,
+            "baseline_balanced_upper_ms": upper,
+            "baseline_low_upper_ms": baseline.get("lowUpper"),
+            "night_within_baseline": (low <= last_night <= upper)
+            if all(isinstance(x, (int, float)) for x in (low, upper, last_night)) else None,
         })
     hrv_values = [h["last_night_avg_ms"] for h in hrv_daily if h["last_night_avg_ms"] is not None]
     hrv_7d_avg = _round(sum(hrv_values) / len(hrv_values), 1) if hrv_values else None
     hrv_status_latest = hrv_daily[0]["status"] if hrv_daily else None
+    hrv_baseline = None
+    if hrv_daily and hrv_daily[0].get("baseline_balanced_low_ms") is not None:
+        hrv_baseline = {
+            "balanced_low_ms": hrv_daily[0]["baseline_balanced_low_ms"],
+            "balanced_upper_ms": hrv_daily[0]["baseline_balanced_upper_ms"],
+            "low_upper_ms": hrv_daily[0]["baseline_low_upper_ms"],
+        }
 
     # --- Sleep: 7-day averages ---
     sleep_hour_values: list[float] = []
@@ -403,16 +476,22 @@ def get_recovery() -> dict[str, Any]:
 
     # --- Body battery (today) ---
     body_battery: dict[str, Any] | None = None
+    latest_bb: dict[str, Any] = {}
     if isinstance(body_battery_raw, list) and body_battery_raw:
-        latest = body_battery_raw[-1] if isinstance(body_battery_raw[-1], dict) else None
-        if latest:
-            body_battery = {
-                "charged": latest.get("charged"),
-                "drained": latest.get("drained"),
-                "highest": latest.get("highestBatteryLevel") or latest.get("highest"),
-                "lowest": latest.get("lowestBatteryLevel") or latest.get("lowest"),
-                "end_of_day": latest.get("endOfDayBatteryLevel"),
-            }
+        latest_bb = body_battery_raw[-1] if isinstance(body_battery_raw[-1], dict) else {}
+    bb_levels = _body_battery_levels(latest_bb)
+    body_battery = {
+        "charged": latest_bb.get("charged") if latest_bb.get("charged") is not None
+        else summary_raw.get("bodyBatteryChargedValue"),
+        "drained": latest_bb.get("drained") if latest_bb.get("drained") is not None
+        else summary_raw.get("bodyBatteryDrainedValue"),
+        "highest": summary_raw.get("bodyBatteryHighestValue") or (max(bb_levels) if bb_levels else None),
+        "lowest": summary_raw.get("bodyBatteryLowestValue") or (min(bb_levels) if bb_levels else None),
+        "current": summary_raw.get("bodyBatteryMostRecentValue") or (bb_levels[-1] if bb_levels else None),
+        "at_wake": summary_raw.get("bodyBatteryAtWakeTime"),
+    }
+    if all(v is None for v in body_battery.values()):
+        body_battery = None
 
     # --- Resting heart rate ---
     rhr_bpm: int | None = None
@@ -425,6 +504,9 @@ def get_recovery() -> dict[str, Any]:
                     rhr_bpm = int(value)
         except (KeyError, TypeError, IndexError):
             pass
+    if rhr_bpm is None and isinstance(summary_raw.get("restingHeartRate"), (int, float)):
+        rhr_bpm = int(summary_raw["restingHeartRate"])
+    rhr_7d = summary_raw.get("lastSevenDaysAvgRestingHeartRate")
 
     # --- Training status ---
     training_status: dict[str, Any] | None = None
@@ -435,13 +517,19 @@ def get_recovery() -> dict[str, Any]:
             if latest_map:
                 first = next(iter(latest_map.values()))
                 if isinstance(first, dict):
+                    code = first.get("trainingStatus")
+                    feedback = first.get("trainingStatusFeedbackPhrase")
                     training_status = {
-                        "status": first.get("trainingStatus"),
-                        "feedback": first.get("trainingStatusFeedbackPhrase"),
-                        "fitness_trend": first.get("fitnessTrend"),
+                        "status": _training_status_label(code, feedback),
+                        "status_code": code,
+                        "feedback": feedback,
+                        "fitness_trend_code": first.get("fitnessTrend"),
+                        "since_date": first.get("sinceDate"),
+                        "paused": first.get("trainingPaused"),
                         "load_tunnel_min": first.get("loadTunnelMin"),
                         "load_tunnel_max": first.get("loadTunnelMax"),
                     }
+                    training_status = {k: v for k, v in training_status.items() if v is not None}
         except Exception:
             pass
 
@@ -450,6 +538,7 @@ def get_recovery() -> dict[str, Any]:
         "hrv": {
             "weekly_avg_ms": hrv_7d_avg,
             "status_latest": hrv_status_latest,
+            "baseline": hrv_baseline,
             "daily": hrv_daily,
         },
         "sleep": {
@@ -458,6 +547,7 @@ def get_recovery() -> dict[str, Any]:
         },
         "body_battery_today": body_battery,
         "resting_heart_rate_bpm": rhr_bpm,
+        "resting_heart_rate_7d_avg_bpm": rhr_7d if isinstance(rhr_7d, (int, float)) else None,
         "training_status": training_status,
     }
 
@@ -996,7 +1086,9 @@ def get_personal_records() -> dict[str, Any]:
     a recent performance against their personal history.
     """
     client = _get_client()
-    raw = _safe(lambda: client.get_personal_records(), default=[])
+    # garminconnect >= 0.3 names this get_personal_record (singular).
+    fetch = getattr(client, "get_personal_record", None) or getattr(client, "get_personal_records")
+    raw = _safe(lambda: fetch(), default=[])
     if not isinstance(raw, list):
         return {"by_sport": {}, "count": 0}
 
@@ -1849,64 +1941,32 @@ def get_gear() -> dict[str, Any]:
       - total_km and total_activities tracked by Garmin
       - status (active / retired) and date added
 
-    Use this to check shoe mileage (typical replacement at 700–800 km),
-    compare equipment usage, or identify which gear is paired with which
-    activities.
+    Use this to check shoe mileage (typical replacement at 700–800 km) or
+    compare equipment usage. Which bike was used on a ride: the `bike`
+    field of get_bike_session / get_ride_fit, or the `gear` column of
+    query_activity_history.
     """
     client = _get_client()
-    # The /gear-service/gear/filterGear endpoint returns HTTP 500
-    # (IllegalArgumentException) for many account types — unusable.
-    # Instead, call get_activity_gear() on each recent activity and
-    # collect unique gear items from the responses.
-    activities = _fetch_recent_activities(client, 90)
-    seen: dict[str, dict[str, Any]] = {}
-    for act in activities[:40]:
-        act_id = act.get("activity_id")
-        if not act_id:
-            continue
-        try:
-            gear_raw = client.get_activity_gear(act_id)
-        except Exception:
-            continue
-        items = gear_raw if isinstance(gear_raw, list) else (
-            gear_raw.get("gear") or [] if isinstance(gear_raw, dict) else []
-        )
-        for g in items:
-            if not isinstance(g, dict):
-                continue
-            uuid = g.get("gearPk") or g.get("gearUUID") or g.get("uuid")
-            key = str(uuid) if uuid else (g.get("displayName") or g.get("customMakeModel") or "")
-            if key and key not in seen:
-                seen[key] = g
-
     gear_list: list[dict[str, Any]] = []
-    for g in seen.values():
-        uuid = g.get("gearPk") or g.get("gearUUID") or g.get("uuid")
-        stats_raw = None
-        if uuid:
-            try:
-                stats_raw = client.get_gear_stats(uuid)
-            except Exception:
-                pass
-        total_m = None
-        total_activities = None
+    for g in _gear_items(client):
+        stats_raw = _gear_call(client.get_gear_stats, g["uuid"]) if g.get("uuid") else None
+        total_m = total_activities = None
         if isinstance(stats_raw, dict):
             total_m = stats_raw.get("totalDistance") or stats_raw.get("distance")
             total_activities = stats_raw.get("totalActivities") or stats_raw.get("activities")
         gear_list.append({
-            "name": g.get("displayName") or g.get("customMakeModel") or g.get("name"),
-            "type": g.get("gearTypeName") or g.get("gearType") or g.get("type"),
-            "uuid": uuid,
+            "name": g.get("name"),
+            "type": g.get("type"),
+            "uuid": g.get("uuid"),
             "total_km": _round(total_m / 1000, 1) if isinstance(total_m, (int, float)) else None,
             "total_activities": int(total_activities) if isinstance(total_activities, (int, float)) else None,
-            "status": g.get("gearStatusName") or g.get("status"),
-            "date_begin": g.get("dateBegin") or g.get("beginDate"),
+            "status": g.get("status"),
+            "date_begin": g.get("date_begin"),
         })
 
     return {
         "count": len(gear_list),
         "gear": gear_list,
-        "source": "inferred from recent activities (last 90 days)",
     }
 
 
@@ -2142,6 +2202,12 @@ def get_bike_session(activity_id: int) -> dict[str, Any]:
       - HR zones: time-in-zone distribution (seconds per zone)
       - Power zones: time-in-zone distribution (seconds per zone)
       - elevation, distance, duration
+      - bike (the gear assigned in Garmin Connect), temperature
+        avg/min/max, left/right balance and Garmin's other pedalling
+        fields when the summary carries them
+
+    For every lap, the per-leg data over time, the power meter that was
+    paired and calibration events, use get_ride_fit.
 
     Use this for analyzing bike workouts when the user asks about power,
     zones, NP/IF, or wants to evaluate intensity. Get the activity_id
@@ -2151,10 +2217,24 @@ def get_bike_session(activity_id: int) -> dict[str, Any]:
     summary_raw = _safe(lambda: client.get_activity(activity_id)) or {}
     hr_zones = _safe(lambda: client.get_activity_hr_in_timezones(activity_id))
     power_zones = _safe(lambda: client.get_activity_power_in_timezones(activity_id))
+    bikes = _activity_gear_names(client, activity_id)
 
     if not isinstance(summary_raw, dict):
         summary_raw = {}
     s = summary_raw.get("summaryDTO") or summary_raw.get("summary") or {}
+
+    def num(*keys: str, nd: int = 0) -> Any:
+        v = next((s[k] for k in keys if isinstance(s.get(k), (int, float)) and not isinstance(s.get(k), bool)), None)
+        return _round(v, nd) if v is not None else None
+
+    # Garmin does not document these names: take every pedalling field it sends.
+    pedaling = {k: _round(v, 2) for k, v in s.items()
+                if isinstance(v, (int, float)) and not isinstance(v, bool)
+                and re.search(r"balance|torque|smooth|pedal|powerphase|platform|stand", k, re.I)}
+    left = next((v for k, v in pedaling.items() if re.search(r"left.*balance|balance.*left", k, re.I)), None)
+    right = next((v for k, v in pedaling.items() if re.search(r"right.*balance|balance.*right", k, re.I)), None)
+    if left is None and right is not None and 0 < right < 100:
+        left = _round(100 - right, 2)
 
     def _zones_to_dict(zones: Any) -> dict[str, int] | None:
         if not isinstance(zones, list) or not zones:
@@ -2188,6 +2268,14 @@ def get_bike_session(activity_id: int) -> dict[str, Any]:
         "max_hr_bpm": _round(s.get("maxHR"), 0) if isinstance(s.get("maxHR"), (int, float)) else None,
         "hr_time_in_zones_sec": _zones_to_dict(hr_zones),
         "power_time_in_zones_sec": _zones_to_dict(power_zones),
+        "bike": ", ".join(bikes) or None,
+        "avg_temp_c": num("averageTemperature", "avgTemperature", nd=1),
+        "min_temp_c": num("minTemperature", nd=1),
+        "max_temp_c": num("maxTemperature", nd=1),
+        "left_balance_pct": left,
+        "right_balance_pct": _round(100 - left, 2) if isinstance(left, (int, float)) and right is None else right,
+        "pedaling_fields_raw": pedaling or None,
+        "more": "per-lap balance, sensors (which power meter), calibration events: get_ride_fit",
     }
 
 
@@ -2207,7 +2295,7 @@ _history_lock = threading.Lock()
 
 _BEST_POWER_RE = re.compile(r"^maxAvgPower_(\d+)$")
 _HISTORY_COLUMNS = [
-    "activity_id", "date", "start_local", "name", "sport", "type_key", "indoor", "location",
+    "activity_id", "date", "start_local", "name", "sport", "type_key", "indoor", "gear", "location",
     "distance_km", "duration_min", "moving_min", "elevation_gain_m", "elevation_loss_m",
     "avg_speed_kmh", "max_speed_kmh", "avg_hr", "max_hr",
     "avg_power_w", "np_w", "max_power_w", "tss", "intensity_factor",
@@ -2347,6 +2435,21 @@ def _sync_history(full: bool = False) -> dict[str, Any]:
             offset += page
             time.sleep(0.5)  # be gentle with Garmin's rate limits
 
+        # Which bike (gear) each activity used: one request per piece of gear.
+        gear_error = None
+        try:
+            first_gear_pass = not any(r.get("gear") for r in cached.values())
+            by_activity = _gear_by_activity(
+                client, 1000 if (full or stop_before is None or first_gear_pass) else 60)
+            for aid, rec in cached.items():
+                name = by_activity.get(int(aid))
+                if name:
+                    rec["gear"] = name
+        except Exception as e:      # gear is a bonus: never fail the sync for it
+            if type(e).__name__ in _FATAL_ERROR_NAMES:
+                raise
+            gear_error = f"{type(e).__name__}: {e}"
+
         rows = sorted(cached.values(), key=lambda r: r.get("start_local") or "", reverse=True)
         _write_atomic(_HISTORY_JSON, json.dumps(rows, ensure_ascii=False, indent=0))
         _write_atomic(_HISTORY_CSV, _csv_for_excel_it(rows), encoding="utf-8-sig")
@@ -2358,6 +2461,8 @@ def _sync_history(full: bool = False) -> dict[str, Any]:
             "activities_total": len(rows),
             "first_date": rows[-1]["date"] if rows else None,
             "last_date": rows[0]["date"] if rows else None,
+            "activities_with_gear": sum(1 for r in rows if r.get("gear")),
+            "gear_error": gear_error,
         }
         _write_atomic(_HISTORY_META, json.dumps(meta, indent=1))
         return meta
@@ -2449,7 +2554,7 @@ def _aggregate(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-_ROW_FIELDS = ("activity_id", "date", "name", "type_key", "indoor", "distance_km", "moving_min",
+_ROW_FIELDS = ("activity_id", "date", "name", "type_key", "indoor", "gear", "distance_km", "moving_min",
                "elevation_gain_m", "avg_speed_kmh", "avg_hr", "avg_power_w", "np_w", "tss",
                "intensity_factor", "avg_cadence", "best_300s_w", "best_1200s_w", "training_load")
 
@@ -2464,6 +2569,7 @@ def query_activity_history(
     limit: int = 20,
     indoor: str = "any",
     auto_sync: bool = True,
+    gear: str = "",
 ) -> dict[str, Any]:
     """Analyse your whole Garmin history (since the first activity) from the local cache.
 
@@ -2471,7 +2577,11 @@ def query_activity_history(
       - sport: bike (default), run, swim, strength, walk, hiit, other, or all
       - start / end: YYYY-MM-DD (inclusive); empty = no limit
       - indoor: "any" (default), "yes" (trainer/virtual), "no" (outdoor)
+      - gear: part of a bike's name as set in Garmin Connect (e.g.
+        "soloist"), to keep only the rides on that bike - and therefore
+        on that power meter
     Modes:
+      - group_by = "gear": one row per bike, same columns as below.
       - group_by = "year" | "month" | "week": one row per period with
         activities, km, hours (moving), elevation, TSS, training load,
         calories, duration-weighted avg NP and HR, best NP, best 5/20/60
@@ -2501,14 +2611,26 @@ def query_activity_history(
     if indoor in ("yes", "no"):
         want = indoor == "yes"
         rows = [r for r in rows if bool(r.get("indoor")) == want]
+    if gear.strip():
+        needle = gear.strip().lower()
+        rows = [r for r in rows if needle in str(r.get("gear") or "").lower()]
 
     out: dict[str, Any] = {
         "cache": {k: meta.get(k) for k in ("last_sync", "activities_total", "first_date", "last_date")},
-        "filter": {"sport": sport, "start": start or None, "end": end or None, "indoor": indoor},
+        "filter": {"sport": sport, "start": start or None, "end": end or None, "indoor": indoor,
+                   "gear": gear.strip() or None},
         "totals": _aggregate(rows),
     }
     group_by = (group_by or "none").strip().lower()
-    if group_by in _PERIOD_FNS:
+    if group_by == "gear":
+        by_gear: dict[str, list[dict[str, Any]]] = {}
+        for r in rows:
+            by_gear.setdefault(r.get("gear") or "(no gear assigned)", []).append(r)
+        out["group_by"] = "gear"
+        out["periods"] = [{"gear": g, "first_date": min(x["date"] for x in rs),
+                           "last_date": max(x["date"] for x in rs), **_aggregate(rs)}
+                          for g, rs in sorted(by_gear.items(), key=lambda kv: -len(kv[1]))]
+    elif group_by in _PERIOD_FNS:
         fn = _PERIOD_FNS[group_by]
         buckets: dict[str, list[dict[str, Any]]] = {}
         for r in rows:
@@ -2886,15 +3008,7 @@ def get_power_curve(days: int = 90, compare_previous: bool = True) -> dict[str, 
     elif isinstance(ftp_raw, (int, float)):
         ftp_w = int(ftp_raw)
 
-    weight_kg: float | None = None
-    # Average over the last 30 days: a single day rarely has a weigh-in.
-    weight_raw = _safe(lambda: client.get_body_composition(
-        (today - timedelta(days=30)).isoformat(), today.isoformat()))
-    if isinstance(weight_raw, dict):
-        avg = weight_raw.get("totalAverage") or {}
-        w = avg.get("weight") if isinstance(avg, dict) else None
-        if isinstance(w, (int, float)) and w > 0:
-            weight_kg = round(w / 1000 if w > 500 else w, 1)  # Garmin uses grams
+    weight_kg, weight_date, weight_source = _current_weight_kg(client)
     if weight_kg:
         for entry in current.values():
             entry["w_per_kg"] = round(entry["power_w"] / weight_kg, 2)
@@ -2904,6 +3018,7 @@ def get_power_curve(days: int = 90, compare_previous: bool = True) -> dict[str, 
         "best_efforts": current or None,
         "cycling_ftp_w": ftp_w,
         "weight_kg": weight_kg,
+        "weight_source": f"{weight_source} {weight_date or ''}".strip() if weight_source else None,
     }
     best20 = current.get("20min")
     if best20:
@@ -3367,6 +3482,719 @@ def get_ride_trace(activity_id: int, bucket_seconds: int = 30) -> dict[str, Any]
 
 
 # ---------------------------------------------------------------------------
+# Gear (bikes): one cached index, shared by several tools
+# ---------------------------------------------------------------------------
+
+_gear_cache: dict[str, Any] = {"at": 0.0, "items": []}
+
+
+def _gear_name(g: dict[str, Any]) -> str | None:
+    name = g.get("displayName") or g.get("customMakeModel") or g.get("name")
+    if not name:
+        name = " ".join(str(x) for x in (g.get("gearMakeName"), g.get("gearModelName")) if x) or None
+    return name
+
+
+def _gear_items(client: Any, max_age_s: int = 3600) -> list[dict[str, Any]]:
+    """The user's gear as [{uuid, name, type, status}], from the v2 gear list.
+
+    Falls back to reading the gear off recent activities when the list
+    endpoint is not available (older garminconnect, or the account type
+    that makes Garmin answer 500).
+    """
+    if _gear_cache["at"] and time.time() - _gear_cache["at"] < max_age_s:
+        return _gear_cache["items"]
+    raw: Any = None
+    if hasattr(client, "get_gear_list"):
+        raw = _safe(lambda: client.get_gear_list(0, 100))
+    if isinstance(raw, dict):
+        raw = raw.get("gear") or raw.get("gearList") or raw.get("items")
+    found: dict[str, dict[str, Any]] = {}
+    if isinstance(raw, list) and raw:
+        for g in raw:
+            if isinstance(g, dict):
+                uuid = g.get("uuid") or g.get("gearUUID") or g.get("gearPk")
+                if uuid:
+                    found[str(uuid)] = g
+    else:
+        for act in _fetch_recent_activities(client, 60)[:12]:
+            items = _safe(lambda a=act: client.get_activity_gear(a["activity_id"]))
+            for g in items if isinstance(items, list) else []:
+                if isinstance(g, dict):
+                    uuid = g.get("uuid") or g.get("gearUUID") or g.get("gearPk")
+                    if uuid:
+                        found.setdefault(str(uuid), g)
+    items = [{
+        "uuid": uuid,
+        "name": _gear_name(g),
+        "type": g.get("gearTypeName") or g.get("gearType") or g.get("type"),
+        "status": g.get("gearStatusName") or g.get("status"),
+        "date_begin": (g.get("dateBegin") or g.get("beginDate") or "")[:10] or None,
+    } for uuid, g in found.items()]
+    _gear_cache.update(at=time.time(), items=items)
+    return items
+
+
+def _gear_call(fn: Callable[..., Any], uuid: str, *args: Any) -> Any:
+    """Call a legacy gear endpoint, which wants the uuid without dashes."""
+    for candidate in dict.fromkeys((str(uuid).replace("-", ""), str(uuid))):
+        out = _safe(lambda c=candidate: fn(c, *args))
+        if out:
+            return out
+    return None
+
+
+def _activity_gear_names(client: Any, activity_id: int) -> list[str]:
+    raw = _safe(lambda: client.get_activity_gear(activity_id))
+    if isinstance(raw, dict):
+        raw = raw.get("gear")
+    names = [_gear_name(g) for g in raw if isinstance(g, dict)] if isinstance(raw, list) else []
+    return [n for n in names if n]
+
+
+def _gear_by_activity(client: Any, limit: int) -> dict[int, str]:
+    """{activity_id: gear name} from each gear's activity list (one request per gear)."""
+    mapping: dict[int, str] = {}
+    for g in _gear_items(client):
+        if not g.get("name"):
+            continue
+        acts = _gear_call(client.get_gear_activities, g["uuid"], limit)
+        for a in acts if isinstance(acts, list) else []:
+            aid = a.get("activityId") if isinstance(a, dict) else None
+            if aid is not None:
+                mapping.setdefault(int(aid), g["name"])
+        time.sleep(0.3)
+    return mapping
+
+
+# ---------------------------------------------------------------------------
+# Tool: get_ride_fit - everything in the original FIT file of a ride
+# ---------------------------------------------------------------------------
+
+def _fit_dir() -> str:
+    path = os.path.join(EXPORT_DIR, "fit")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def _load_fit(activity_id: int, refresh: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Decoded FIT messages for an activity plus {name, bike, utc_offset_s, source}.
+
+    The file and a small metadata sidecar are cached under export/fit/, so
+    asking again (different windows, another question) costs no Garmin
+    request.
+    """
+    import garmin_fit
+
+    fit_path = os.path.join(_fit_dir(), f"{int(activity_id)}.fit")
+    meta_path = os.path.join(_fit_dir(), f"{int(activity_id)}.meta.json")
+    meta = _read_json(meta_path, {}) if not refresh else {}
+    if not refresh and os.path.exists(fit_path):
+        with open(fit_path, "rb") as f:
+            data = f.read()
+        source = "local cache"
+    else:
+        client = _get_client()
+        fmt = getattr(client, "ActivityDownloadFormat", None)
+        if fmt is None:
+            from garminconnect import Garmin
+            fmt = Garmin.ActivityDownloadFormat
+        payload = client.download_activity(activity_id, dl_fmt=fmt.ORIGINAL)
+        data = garmin_fit.extract_fit(payload)
+        tmp = fit_path + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, fit_path)
+        source = "downloaded from Garmin"
+    if not meta:
+        client = _get_client()
+        summary = _safe(lambda: client.get_activity(activity_id)) or {}
+        dto = (summary.get("summaryDTO") or {}) if isinstance(summary, dict) else {}
+        offset = None
+        try:
+            local = datetime.fromisoformat(str(dto.get("startTimeLocal"))[:19])
+            gmt = datetime.fromisoformat(str(dto.get("startTimeGMT"))[:19])
+            offset = int((local - gmt).total_seconds())
+        except ValueError:
+            pass
+        meta = {
+            "name": summary.get("activityName") if isinstance(summary, dict) else None,
+            "type_key": ((summary.get("activityTypeDTO") or {}).get("typeKey")) if isinstance(summary, dict) else None,
+            "bike": ", ".join(_activity_gear_names(client, activity_id)) or None,
+            "utc_offset_s": offset,
+        }
+        if meta["name"] or meta["bike"]:
+            _write_atomic(meta_path, json.dumps(meta, ensure_ascii=False))
+    return garmin_fit.decode(data), {**meta, "source": source, "file": fit_path}
+
+
+@mcp.tool()
+def get_ride_fit(
+    activity_id: int,
+    windows: str = "",
+    timeline_minutes: int = 10,
+    laps: bool = True,
+    refresh: bool = False,
+) -> dict[str, Any]:
+    """The complete picture of one ride, read from its original FIT file.
+
+    The FIT file the head unit recorded holds far more than Garmin Connect's
+    summary. This tool downloads it once (then works from the local copy)
+    and returns, every value with its unit in the name:
+      - session: time, distance, ascent, avg/NP/max power, work (kJ), TSS,
+        IF, HR, cadence, temperature (avg/min/max), LEFT/RIGHT BALANCE,
+        torque effectiveness and pedal smoothness per leg, time standing,
+        plus the FTP, weight and HR limits set on the device that day
+      - power: best 5 s .. 60 min of the ride (true 1 s data, with W/kg),
+        minutes in Coggan zones, and data quality (dropouts, zero-power
+        while pedalling, spikes, balance coverage)
+      - balance: power-weighted left/right share overall, by power band
+        and by cadence band - how to spot a dual-sided meter reading wrong
+      - laps: EVERY lap with time, distance, ascent, avg/NP/max power, HR,
+        cadence, left/right, torque effectiveness, pedal smoothness,
+        temperature, W per bpm, VAM
+      - devices: head unit, the POWER SOURCE actually used (manufacturer,
+        product, serial, ANT+ id, firmware, battery status and voltage)
+        and the other paired sensors
+      - events: calibration / zero offset events with time and value and
+        the 10 min before vs after (power, HR, W/bpm, left %, temperature),
+        pauses, gear shifts
+      - timeline: power, HR, cadence, left % and temperature every
+        `timeline_minutes`, to see drift with time or cold
+      - windows: your own intervals, e.g. windows="32-51, 1:35:00-1:53:00"
+        (plain numbers are minutes from the start) - to compare the same
+        climb ridden twice
+
+    Use it to check which power meter/bike produced the watts, to diagnose
+    a meter (balance, drift, dropouts), to analyse climbs and laps of an
+    outdoor ride, or whenever get_bike_session is not detailed enough.
+    refresh=True downloads the file again.
+    """
+    import garmin_fit
+
+    try:
+        messages, meta = _load_fit(activity_id, refresh=refresh)
+    except Exception as e:
+        if type(e).__name__ in _FATAL_ERROR_NAMES:
+            raise
+        return {"activity_id": activity_id, "error": f"{type(e).__name__}: {e}"}
+    report = garmin_fit.analyze(
+        messages, laps=laps, timeline_min=timeline_minutes, windows=windows,
+        utc_offset_s=meta.get("utc_offset_s"),
+    )
+    return {
+        "activity_id": activity_id,
+        "name": meta.get("name"),
+        "type_key": meta.get("type_key"),
+        "bike": meta.get("bike"),
+        "fit_source": meta.get("source"),
+        **report,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Tool: get_sleep_night - one night in detail
+# ---------------------------------------------------------------------------
+
+_SLEEP_STAGES = {0: "deep", 1: "light", 2: "rem", 3: "awake"}
+
+
+def _ms_local_clock(ms: Any) -> str | None:
+    """Garmin '...TimestampLocal' (ms, local wall time stored as if UTC) -> 'HH:MM'."""
+    if not isinstance(ms, (int, float)) or isinstance(ms, bool):
+        return None
+    return (datetime(1970, 1, 1) + timedelta(milliseconds=ms)).strftime("%H:%M")
+
+
+def _sec_to_min(v: Any) -> float | None:
+    return _round(v / 60, 0) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+@mcp.tool()
+def get_sleep_night(day: str = "") -> dict[str, Any]:
+    """One night of sleep in detail (the night that ENDS on `day`, default today).
+
+    Returns, units in the names:
+      - bedtime_local / wake_local, window_min, asleep_min, awake_min,
+        awake_count, naps
+      - stages_min: deep / light / rem / awake, and their share
+      - onset: minutes awake in the first 30 and 60 minutes of the sleep
+        window and when the first deep-sleep block began - Garmin has no
+        "sleep latency" field, so this is how a difficult start shows up
+      - awake_periods: every wake-up with clock time and minutes
+      - score: overall value and qualifier, sub-scores, Garmin's feedback
+      - overnight: average / lowest heart rate, average HRV and HRV status,
+        respiration, SpO2, average stress, body battery gained, restless
+        moments
+      - sleep_need_min when Garmin provides it
+      - timeline: the stage sequence as [clock, stage, minutes]
+
+    Use this for a specific night (e.g. after a long ride or a late
+    dinner). For averages use get_recovery; for many nights
+    get_recovery_history.
+    """
+    client = _get_client()
+    day = day.strip() or _today_iso()
+    raw = _safe(lambda: client.get_sleep_data(day))
+    dto = raw.get("dailySleepDTO") if isinstance(raw, dict) else None
+    if not isinstance(dto, dict) or not dto.get("sleepTimeSeconds"):
+        return {"date": day, "error": "no sleep recorded for this night"}
+
+    start_l, end_l = dto.get("sleepStartTimestampLocal"), dto.get("sleepEndTimestampLocal")
+    start_g = dto.get("sleepStartTimestampGMT")
+    offset_ms = (start_l - start_g) if isinstance(start_l, (int, float)) and isinstance(start_g, (int, float)) else 0
+    window_s = (end_l - start_l) / 1000 if isinstance(start_l, (int, float)) and isinstance(end_l, (int, float)) else None
+
+    def gmt_ms(v: Any) -> float | None:
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            return float(v)
+        if isinstance(v, str):
+            try:
+                return (datetime.fromisoformat(v[:19]) - datetime(1970, 1, 1)).total_seconds() * 1000
+            except ValueError:
+                return None
+        return None
+
+    # Stage timeline, consecutive equal stages merged.
+    blocks: list[list[Any]] = []          # [start_ms_gmt, end_ms_gmt, stage]
+    for lv in raw.get("sleepLevels") or []:
+        if not isinstance(lv, dict):
+            continue
+        a, b = gmt_ms(lv.get("startGMT")), gmt_ms(lv.get("endGMT"))
+        level = lv.get("activityLevel")
+        stage = _SLEEP_STAGES.get(int(level)) if isinstance(level, (int, float)) else None
+        if a is None or b is None or stage is None or b <= a:
+            continue
+        if blocks and blocks[-1][2] == stage and abs(blocks[-1][1] - a) < 1000:
+            blocks[-1][1] = b
+        else:
+            blocks.append([a, b, stage])
+    blocks.sort(key=lambda x: x[0])
+
+    def awake_within(minutes: int) -> float | None:
+        if not blocks:
+            return None
+        t0 = blocks[0][0]
+        limit = t0 + minutes * 60000
+        return _round(sum(max(0.0, min(b, limit) - max(a, t0)) for a, b, st in blocks if st == "awake") / 60000, 0)
+
+    first_deep = next((a for a, b, st in blocks if st == "deep"), None)
+    awake_periods = [{"at_local": _ms_local_clock(a + offset_ms), "min": _round((b - a) / 60000, 0)}
+                     for a, b, st in blocks if st == "awake" and b - a >= 60000]
+    timeline = [[_ms_local_clock(a + offset_ms), st, _round((b - a) / 60000, 0)] for a, b, st in blocks]
+
+    stages = {k: _sec_to_min(dto.get(f"{k}SleepSeconds")) for k in ("deep", "light", "rem", "awake")}
+    asleep_s = dto.get("sleepTimeSeconds")
+    scores = dto.get("sleepScores") if isinstance(dto.get("sleepScores"), dict) else {}
+    overall = scores.get("overall") if isinstance(scores.get("overall"), dict) else {}
+    sub = {}
+    for key, val in scores.items():
+        if key != "overall" and isinstance(val, dict) and (val.get("qualifierKey") or val.get("value") is not None):
+            sub[key] = val.get("qualifierKey") or val.get("value")
+
+    hr = [x.get("value") for x in raw.get("sleepHeartRate") or []
+          if isinstance(x, dict) and isinstance(x.get("value"), (int, float))]
+    need = dto.get("sleepNeed") if isinstance(dto.get("sleepNeed"), dict) else {}
+
+    out = {
+        "date": dto.get("calendarDate") or day,
+        "bedtime_local": _ms_local_clock(start_l),
+        "wake_local": _ms_local_clock(end_l),
+        "window_min": _sec_to_min(window_s),
+        "asleep_min": _sec_to_min(asleep_s),
+        "asleep_h": _round(asleep_s / 3600, 2) if isinstance(asleep_s, (int, float)) else None,
+        "awake_min": stages.get("awake"),
+        "awake_count": dto.get("awakeCount"),
+        "nap_min": _sec_to_min(dto.get("napTimeSeconds")) or None,
+        "stages_min": {k: v for k, v in stages.items() if v is not None},
+        "stages_pct": {k: _round(dto[f"{k}SleepSeconds"] / asleep_s * 100, 0)
+                       for k in ("deep", "light", "rem")
+                       if isinstance(dto.get(f"{k}SleepSeconds"), (int, float)) and asleep_s},
+        "onset": {
+            "awake_in_first_30_min": awake_within(30),
+            "awake_in_first_60_min": awake_within(60),
+            "first_deep_sleep_local": _ms_local_clock(first_deep + offset_ms) if first_deep is not None else None,
+            "min_to_first_deep_sleep": _round((first_deep - blocks[0][0]) / 60000, 0)
+            if first_deep is not None and blocks else None,
+        },
+        "awake_periods": awake_periods or None,
+        "score": {
+            "value": overall.get("value"),
+            "qualifier": overall.get("qualifierKey"),
+            "sub_scores": sub or None,
+            "feedback": dto.get("sleepScoreFeedback"),
+            "insight": dto.get("sleepScoreInsight"),
+        },
+        "overnight": {
+            "avg_hr_bpm": _round(dto.get("avgHeartRate"), 0) or (_round(sum(hr) / len(hr), 0) if hr else None),
+            "lowest_hr_bpm": min(hr) if hr else None,
+            "resting_hr_bpm": raw.get("restingHeartRate"),
+            "avg_hrv_ms": raw.get("avgOvernightHrv") or dto.get("avgSleepHRV"),
+            "hrv_status": raw.get("hrvStatus"),
+            "avg_respiration_brpm": _round(dto.get("averageRespirationValue"), 1),
+            "avg_spo2_pct": dto.get("averageSpO2Value") or dto.get("avgSpO2"),
+            "avg_stress": _round(dto.get("avgSleepStress"), 0),
+            "body_battery_change": raw.get("bodyBatteryChange"),
+            "restless_moments": raw.get("restlessMomentsCount"),
+        },
+        "sleep_need_min": need.get("actual") or need.get("baseline"),
+        "timeline": timeline[:80] or None,
+    }
+    for key in ("onset", "score", "overnight"):
+        out[key] = {k: v for k, v in out[key].items() if v is not None}
+    return {k: v for k, v in out.items() if v not in (None, {}, [])}
+
+
+# ---------------------------------------------------------------------------
+# Tool: get_recovery_history - one row per day
+# ---------------------------------------------------------------------------
+
+def _chunks(start: date, end: date, days: int = 28) -> list[tuple[str, str]]:
+    out, cur = [], start
+    while cur <= end:
+        stop = min(cur + timedelta(days=days - 1), end)
+        out.append((cur.isoformat(), stop.isoformat()))
+        cur = stop + timedelta(days=1)
+    return out
+
+
+def _first(d: dict[str, Any], *keys: str) -> Any:
+    for k in keys:
+        if d.get(k) is not None:
+            return d[k]
+    return None
+
+
+def _dated_dicts(raw: Any, depth: int = 0) -> list[dict[str, Any]]:
+    """Every dict carrying a calendarDate, anywhere in a Garmin payload."""
+    out: list[dict[str, Any]] = []
+    if depth > 6:
+        return out
+    if isinstance(raw, list):
+        for item in raw:
+            out.extend(_dated_dicts(item, depth + 1))
+    elif isinstance(raw, dict):
+        if isinstance(raw.get("calendarDate"), str) and _DATE_RE.match(raw["calendarDate"]):
+            out.append(raw)
+        else:
+            for v in raw.values():
+                if isinstance(v, (dict, list)):
+                    out.extend(_dated_dicts(v, depth + 1))
+    return out
+
+
+_RECOVERY_COLUMNS = [
+    "date", "hrv_night_ms", "hrv_weekly_avg_ms", "hrv_baseline_low_ms", "hrv_baseline_upper_ms",
+    "hrv_status", "hrv_within_baseline", "resting_hr_bpm", "sleep_h", "sleep_score", "deep_min",
+    "rem_min", "awake_min", "bedtime_local", "wake_local", "readiness_score", "readiness_level",
+    "recovery_time_h", "body_battery_high", "body_battery_low", "body_battery_charged",
+    "body_battery_drained",
+]
+
+
+@mcp.tool()
+def get_recovery_history(days: int = 30) -> dict[str, Any]:
+    """Day-by-day recovery for the last `days` days (default 30, max 120).
+
+    One row per day, as columns (index i of every list is the same day):
+      - hrv_night_ms, hrv_weekly_avg_ms, Garmin's personal HRV baseline
+        band (hrv_baseline_low_ms .. hrv_baseline_upper_ms), hrv_status
+        and hrv_within_baseline (is last night inside your own band?)
+      - resting_hr_bpm
+      - sleep_h, sleep_score, deep_min, rem_min, awake_min,
+        bedtime_local, wake_local
+      - readiness_score, readiness_level, recovery_time_h (morning value)
+      - body_battery_high / low / charged / drained
+
+    Also saved to export/recovery_history.csv (Italian Excel format) and
+    .json on this PC. Combine with query_activity_history(group_by="none")
+    over the same dates to see what lowers HRV: hard rides, gym, late
+    nights. Uses about one Garmin request per 28 days per metric.
+    """
+    days = max(7, min(int(days), 120))
+    client = _get_client()
+    end = date.today()
+    start = end - timedelta(days=days - 1)
+    s, e = start.isoformat(), end.isoformat()
+    parts = _chunks(start, end)
+
+    def ranged(name: str) -> list[Any]:
+        fn = getattr(client, name, None)
+        if fn is None:
+            return [{"_missing": name}]
+        return [_safe(lambda a=a, b=b: fn(a, b)) for a, b in parts]
+
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        f_hrv = ex.submit(ranged, "get_hrv_data_range")
+        f_bb = ex.submit(ranged, "get_body_battery")
+        f_ready = ex.submit(ranged, "get_training_readiness_range")
+        f_rhr = ex.submit(_safe, lambda: client.get_rhr_daily(s, e))
+        f_sleep = ex.submit(_safe, lambda: client.get_sleep_daily(s, e))
+        hrv_raw, bb_raw, ready_raw = f_hrv.result(), f_bb.result(), f_ready.result()
+        rhr_raw, sleep_raw = f_rhr.result(), f_sleep.result()
+
+    rows: dict[str, dict[str, Any]] = {
+        (start + timedelta(days=i)).isoformat(): {} for i in range(days)
+    }
+
+    for h in _dated_dicts(hrv_raw):
+        row = rows.get(h["calendarDate"][:10])
+        if row is None:
+            continue
+        base = h.get("baseline") if isinstance(h.get("baseline"), dict) else {}
+        night, low, upper = h.get("lastNightAvg"), base.get("balancedLow"), base.get("balancedUpper")
+        row.update({
+            "hrv_night_ms": night, "hrv_weekly_avg_ms": h.get("weeklyAvg"),
+            "hrv_baseline_low_ms": low, "hrv_baseline_upper_ms": upper, "hrv_status": h.get("status"),
+            "hrv_within_baseline": (low <= night <= upper)
+            if all(isinstance(x, (int, float)) for x in (night, low, upper)) else None,
+        })
+
+    for r in rhr_raw if isinstance(rhr_raw, list) else []:
+        row = rows.get(str(r.get("calendarDate"))[:10]) if isinstance(r, dict) else None
+        if row is not None and isinstance(r.get("value"), (int, float)):
+            row["resting_hr_bpm"] = int(r["value"])
+
+    for d in _dated_dicts(sleep_raw):
+        row = rows.get(d["calendarDate"][:10])
+        if row is None:
+            continue
+        v = d.get("values") if isinstance(d.get("values"), dict) else d
+        total = _first(v, "totalSleepTimeInSeconds", "sleepTimeSeconds", "totalSleepSeconds")
+        row.update({
+            "sleep_h": _round(total / 3600, 2) if isinstance(total, (int, float)) else None,
+            "sleep_score": _first(v, "sleepScore", "overallSleepScore"),
+            "deep_min": _sec_to_min(_first(v, "deepTime", "deepSleepSeconds")),
+            "rem_min": _sec_to_min(_first(v, "remTime", "remSleepSeconds")),
+            "awake_min": _sec_to_min(_first(v, "awakeTime", "awakeSleepSeconds")),
+            "bedtime_local": _ms_local_clock(_first(v, "localSleepStartTimeInMillis", "sleepStartTimestampLocal")),
+            "wake_local": _ms_local_clock(_first(v, "localSleepEndTimeInMillis", "sleepEndTimestampLocal")),
+        })
+        if row.get("resting_hr_bpm") is None and isinstance(v.get("restingHeartRate"), (int, float)):
+            row["resting_hr_bpm"] = int(v["restingHeartRate"])
+        if row.get("hrv_night_ms") is None and isinstance(v.get("avgOvernightHrv"), (int, float)):
+            row["hrv_night_ms"] = v["avgOvernightHrv"]
+
+    # Several readiness entries per day: keep the morning one (first by timestamp).
+    for r in sorted(_dated_dicts(ready_raw), key=lambda x: str(x.get("timestampLocal") or x.get("timestamp") or "")):
+        row = rows.get(r["calendarDate"][:10])
+        if row is None or "readiness_score" in row or r.get("score") is None:
+            continue
+        row.update({"readiness_score": r.get("score"), "readiness_level": r.get("level"),
+                    "recovery_time_h": _minutes_to_hours(r.get("recoveryTime"))})
+
+    for chunk in bb_raw:
+        for b in chunk if isinstance(chunk, list) else []:
+            if not isinstance(b, dict):
+                continue
+            row = rows.get(str(b.get("date") or b.get("calendarDate"))[:10])
+            if row is None:
+                continue
+            levels = _body_battery_levels(b)
+            row.update({"body_battery_high": max(levels) if levels else None,
+                        "body_battery_low": min(levels) if levels else None,
+                        "body_battery_charged": b.get("charged"), "body_battery_drained": b.get("drained")})
+
+    ordered = [{"date": d, **r} for d, r in sorted(rows.items())]
+    columns = {c: [r.get(c) for r in ordered] for c in _RECOVERY_COLUMNS}
+    empty = [c for c, vals in columns.items() if all(v is None for v in vals)]
+
+    try:
+        os.makedirs(EXPORT_DIR, exist_ok=True)
+        _write_atomic(os.path.join(EXPORT_DIR, "recovery_history.json"), json.dumps(ordered, ensure_ascii=False, indent=0))
+        buf = io.StringIO()
+        w = csv.writer(buf, delimiter=";", lineterminator="\r\n")
+        w.writerow(_RECOVERY_COLUMNS)
+        for r in ordered:
+            w.writerow(["" if r.get(c) is None else ("si" if r[c] is True else "no" if r[c] is False else
+                        f"{r[c]:g}".replace(".", ",") if isinstance(r[c], float) else r[c]) for c in _RECOVERY_COLUMNS])
+        _write_atomic(os.path.join(EXPORT_DIR, "recovery_history.csv"), buf.getvalue(), encoding="utf-8-sig")
+        saved: str | None = os.path.join(EXPORT_DIR, "recovery_history.csv")
+    except OSError:
+        saved = None
+
+    nights = [r for r in ordered if r.get("hrv_within_baseline") is not None]
+    diagnostics = {}
+    for name, raw in (("hrv", hrv_raw), ("sleep", sleep_raw), ("readiness", ready_raw), ("body_battery", bb_raw)):
+        cols = {"hrv": "hrv_night_ms", "sleep": "sleep_h", "readiness": "readiness_score", "body_battery": "body_battery_high"}
+        if cols[name] in empty:
+            diagnostics[name] = _raw_sample(raw)
+    return {
+        "period": {"start": s, "end": e, "days": days},
+        "hrv_nights_within_baseline": sum(1 for r in nights if r["hrv_within_baseline"]),
+        "hrv_nights_outside_baseline": sum(1 for r in nights if not r["hrv_within_baseline"]),
+        "days": {c: v for c, v in columns.items() if c not in empty},
+        "csv_file": saved,
+        "diagnostics": diagnostics or None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Tool: get_weight_history
+# ---------------------------------------------------------------------------
+
+def _grams_to_kg(v: Any) -> float | None:
+    if not isinstance(v, (int, float)) or isinstance(v, bool) or v <= 0:
+        return None
+    return _round(v / 1000 if v > 500 else v, 1)      # Garmin stores grams
+
+
+def _weigh_ins(client: Any, days: int) -> dict[str, float]:
+    """{date: kg} from Garmin's weigh-in endpoints (manual entries and scales)."""
+    end = date.today()
+    start = end - timedelta(days=days)
+    out: dict[str, float] = {}
+    for name in ("get_weigh_ins", "get_weight_snapshot", "get_body_composition"):
+        fn = getattr(client, name, None)
+        if fn is None:
+            continue
+        raw = _safe(lambda f=fn: f(start.isoformat(), end.isoformat()))
+        for d, v in _collect_series(raw, ("weight",)).items():
+            kg = _grams_to_kg(v)
+            if kg and 30 < kg < 200:
+                out[d] = kg
+        if out:
+            break
+    return out
+
+
+def _current_weight_kg(client: Any) -> tuple[float | None, str | None, str | None]:
+    """(kg, date, source): latest weigh-in of the last year, else the profile weight."""
+    series = _weigh_ins(client, 365)
+    if series:
+        d = max(series)
+        return series[d], d, "weigh-in"
+    profile = _safe(lambda: client.get_user_profile())
+    user = profile.get("userData") if isinstance(profile, dict) and isinstance(profile.get("userData"), dict) else {}
+    kg = _grams_to_kg(user.get("weight"))
+    return (kg, None, "profile setting") if kg else (None, None, None)
+
+
+@mcp.tool()
+def get_weight_history(days: int = 180) -> dict[str, Any]:
+    """Body weight: latest value and the weigh-ins of the last `days` days.
+
+    Reads Garmin Connect weigh-ins (typed in the app or from a Garmin
+    scale); with none in the period it falls back to the weight set in the
+    user profile. Returns latest_kg with its date and source, the list of
+    weigh-ins, min / max / change over the period, and W/kg at the current
+    FTP. Use for W/kg and to follow a weight target.
+    """
+    days = max(7, min(int(days), 730))
+    client = _get_client()
+    series = _weigh_ins(client, days)
+    latest, latest_date, source = _current_weight_kg(client)
+    ftp_raw = _safe(lambda: client.get_cycling_ftp())
+    if isinstance(ftp_raw, list) and ftp_raw:
+        ftp_raw = ftp_raw[0]
+    ftp = ftp_raw.get("functionalThresholdPower") if isinstance(ftp_raw, dict) else None
+    items = sorted(series.items())
+    return {
+        "latest_kg": latest,
+        "latest_date": latest_date,
+        "source": source,
+        "ftp_w": ftp,
+        "ftp_w_per_kg": _round(ftp / latest, 2) if isinstance(ftp, (int, float)) and latest else None,
+        "period_days": days,
+        "weigh_in_count": len(items),
+        "min_kg": min(series.values()) if series else None,
+        "max_kg": max(series.values()) if series else None,
+        "change_kg": _round(items[-1][1] - items[0][1], 1) if len(items) > 1 else None,
+        "weigh_ins": [{"date": d, "kg": kg} for d, kg in items][-120:] or None,
+        "note": None if series else "no weigh-ins in this period: add your weight in Garmin Connect "
+                                    "(Health Stats > Weight) to get a real series",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Tool: inspect_raw - look at what Garmin really sends
+# ---------------------------------------------------------------------------
+
+def _outline(raw: Any, depth: int = 0, max_depth: int = 4) -> Any:
+    """A trimmed copy of a payload: every key, short values, 2 items per list."""
+    if isinstance(raw, dict):
+        if depth >= max_depth:
+            return f"{{{len(raw)} keys}}"
+        return {str(k): _outline(v, depth + 1, max_depth) for k, v in list(raw.items())[:120]}
+    if isinstance(raw, (list, tuple)):
+        if depth >= max_depth:
+            return f"[{len(raw)} items]"
+        head = [_outline(x, depth + 1, max_depth) for x in raw[:2]]
+        return head + ([f"... {len(raw) - 2} more"] if len(raw) > 2 else [])
+    if isinstance(raw, str) and len(raw) > 80:
+        return raw[:77] + "..."
+    if isinstance(raw, (datetime, date)):
+        return raw.isoformat()
+    return raw
+
+
+@mcp.tool()
+def inspect_raw(source: str, activity_id: int = 0, day: str = "", path: str = "", max_chars: int = 6000) -> dict[str, Any]:
+    """Developer tool: show the raw Garmin payload behind a tool, trimmed.
+
+    Garmin Connect's API is undocumented, so field names are checked here
+    before a tool is written or fixed. `source` is one of:
+      activity, activity_splits, activity_details, activity_gear,
+      activity_list (latest 3), gear_list, sleep, hrv, readiness,
+      training_status, user_summary, body_battery, weigh_ins,
+      user_profile, devices, fit (decoded FIT messages of an activity).
+    `path` drills into the payload with dots (e.g. "summaryDTO", or for
+    fit a message name such as "event", "device_info", "lap", "22").
+    Not for everyday analysis.
+    """
+    client = _get_client()
+    day = day.strip() or _today_iso()
+    week_ago = (date.today() - timedelta(days=30)).isoformat()
+    sources: dict[str, Callable[[], Any]] = {
+        "activity": lambda: client.get_activity(activity_id),
+        "activity_splits": lambda: client.get_activity_splits(activity_id),
+        "activity_details": lambda: client.get_activity_details(activity_id, maxchart=20, maxpoly=0),
+        "activity_gear": lambda: client.get_activity_gear(activity_id),
+        "activity_list": lambda: client.get_activities(0, 3),
+        "gear_list": lambda: client.get_gear_list(0, 50),
+        "sleep": lambda: client.get_sleep_data(day),
+        "hrv": lambda: client.get_hrv_data(day),
+        "readiness": lambda: client.get_training_readiness(day),
+        "training_status": lambda: client.get_training_status(day),
+        "user_summary": lambda: client.get_user_summary(day),
+        "body_battery": lambda: client.get_body_battery(day, day),
+        "weigh_ins": lambda: client.get_weigh_ins(week_ago, day),
+        "user_profile": lambda: client.get_user_profile(),
+        "devices": lambda: client.get_devices(),
+        "fit": lambda: _load_fit(activity_id)[0],
+    }
+    key = source.strip().lower()
+    if key not in sources:
+        return {"error": f"unknown source {source!r}", "sources": sorted(sources)}
+    try:
+        raw = sources[key]()
+    except Exception as e:
+        if type(e).__name__ in _FATAL_ERROR_NAMES:
+            raise
+        return {"source": key, "error": f"{type(e).__name__}: {e}"}
+    if key == "fit":
+        raw = {k.replace("_mesgs", ""): v for k, v in raw.items()}
+        if not path:
+            return {"source": key, "messages": {k: len(v) for k, v in raw.items()}}
+    for part in [p for p in path.split(".") if p]:
+        if isinstance(raw, dict) and part in raw:
+            raw = raw[part]
+        elif isinstance(raw, list) and part.isdigit() and int(part) < len(raw):
+            raw = raw[int(part)]
+        else:
+            keys = sorted(map(str, raw)) if isinstance(raw, dict) else f"list of {len(raw)}" if isinstance(raw, list) else None
+            return {"source": key, "error": f"path part {part!r} not found", "available": keys}
+    if key == "fit" and isinstance(raw, list):
+        raw = [{str(k): v for k, v in m.items()} for m in raw[:40]]
+        text = json.dumps(raw, default=str, ensure_ascii=False)
+    else:
+        text = json.dumps(_outline(raw), default=str, ensure_ascii=False)
+    limit = max(500, min(int(max_chars), 20000))
+    return {"source": key, "path": path or None, "chars": len(text), "truncated": len(text) > limit,
+            "payload": text[:limit]}
+
+
+# ---------------------------------------------------------------------------
 # Tool 24: get_mindfulness_session
 # ---------------------------------------------------------------------------
 
@@ -3425,14 +4253,22 @@ def get_mindfulness_session(activity_id: int) -> dict[str, Any]:
 # Tool 25: get_intervals_session
 # ---------------------------------------------------------------------------
 
+def _lap_num(lap: dict[str, Any], *keys: str, nd: int = 0) -> Any:
+    v = next((lap[k] for k in keys if isinstance(lap.get(k), (int, float)) and not isinstance(lap.get(k), bool)), None)
+    return _round(v, nd) if v is not None else None
+
+
 @mcp.tool()
 def get_intervals_session(activity_id: int) -> dict[str, Any]:
     """Lap-by-lap breakdown for HIIT, cardio, or any interval-based session.
 
     Works on any activity type with lap structure: HIIT, treadmill
-    intervals, cardio circuits, structured workouts. Returns per-lap:
-    duration, distance, avg HR, max HR, avg pace (if applicable),
-    intensity type (active / rest if detected).
+    intervals, cardio circuits, structured workouts, and outdoor or
+    indoor RIDES (manual and auto laps). Returns per-lap: duration,
+    distance, avg HR, max HR, avg pace (if applicable), and for rides
+    avg / normalized / max power, cadence, elevation gain, temperature;
+    intensity type (active / rest if detected). For left/right balance
+    and pedalling data per lap use get_ride_fit.
 
     Aggregates: total laps, active laps, rest laps, avg HR overall,
     estimated work-to-rest ratio.
@@ -3492,7 +4328,18 @@ def get_intervals_session(activity_id: int) -> dict[str, Any]:
             "avg_hr_bpm": _round(avg_hr, 0) if isinstance(avg_hr, (int, float)) else None,
             "max_hr_bpm": _round(max_hr, 0) if isinstance(max_hr, (int, float)) else None,
             "avg_pace": pace,
+            "avg_power_w": _lap_num(lap, "averagePower", "avgPower"),
+            "np_w": _lap_num(lap, "normalizedPower", "normPower"),
+            "max_power_w": _lap_num(lap, "maxPower"),
+            "avg_cadence_rpm": _lap_num(lap, "averageBikeCadence", "averageBikingCadenceInRevPerMinute",
+                                        "averageRunCadence"),
+            "elevation_gain_m": _lap_num(lap, "elevationGain"),
+            "avg_temp_c": _lap_num(lap, "averageTemperature", nd=1),
         })
+        if laps_out[-1]["avg_power_w"] is not None and isinstance(avg_speed, (int, float)):
+            laps_out[-1]["avg_pace"] = None            # a ride: speed, not pace
+            laps_out[-1]["avg_speed_kmh"] = _round(avg_speed * 3.6, 1)
+        laps_out[-1] = {k: v for k, v in laps_out[-1].items() if v is not None}
 
     work_to_rest = None
     if rest_duration > 0:

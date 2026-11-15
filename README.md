@@ -236,6 +236,11 @@ Claude calls them automatically as needed — you don't have to memorize them, b
 | `get_stress_data(days=7)` | daily stress (rest/low/medium/high minutes) |
 | `get_personal_records` | PRs by sport (best times across distances, longest, power records) |
 | `get_ride_trace(activity_id, bucket_seconds=30)` | power / cadence / HR of one ride over time (the Garmin Connect charts as numbers): per-block stats from workout laps or auto-detected work/recovery blocks, in-block fade and HR drift, time in cadence bands |
+| `get_ride_fit(activity_id, windows, timeline_minutes)` | everything in the ride's original FIT file: left/right balance, torque effectiveness and pedal smoothness (session, every lap, by power and cadence band), all laps with power/HR/cadence/temperature, the power meter and sensors paired (ANT+ id, firmware, battery), calibration events with before/after, best power with W/kg, Coggan zones, dropouts and spikes, a timeline to spot drift, and custom windows to compare two climbs. The file is cached in `export/fit/` |
+| `get_sleep_night(day)` | one night in detail: bedtime, wake time, stages, every wake-up, minutes awake in the first 30/60 min, score, overnight HR / HRV / stress, stage timeline |
+| `get_recovery_history(days=30)` | one row per day: HRV with Garmin's personal baseline band, resting HR, sleep, readiness, recovery time, body battery; also saved to `export/recovery_history.csv` |
+| `get_weight_history(days=180)` | weigh-ins, latest weight and W/kg at the current FTP |
+| `inspect_raw(source, ...)` | developer tool: the raw Garmin payload (or decoded FIT messages) behind a tool, trimmed |
 | `sync_activity_history(full=False)` | downloads your whole activity history (first run) or just new activities into `export/activities.csv` (opens in Italian Excel) and `export/activities.json`; start GPS coordinates are not saved; `export/` is git-ignored |
 | `query_activity_history(sport, start, end, group_by, sort_by, limit, indoor)` | analyses the full history from that cache: per year/month/week totals (km, hours, elevation, TSS, load, avg NP/HR, best 5/20/60 min power) or the top rides by any column; refreshes itself when older than 6 h |
 | `get_performance_trend(weeks=26)` | Performance Stats history: weekly VO2max (bike/run), FTP, hill score, endurance score with first/latest/peak; today's cycling ability, heat/altitude acclimation, fitness age |
@@ -288,6 +293,12 @@ Adapt the persona and constraints (current injuries, target races, time availabl
 ### Why this matters
 
 The connector exposes 8 tools that are individually cheap to call (~0.5-3s each). The cost of *not* using them is generic advice that ignores your fitness reality — exactly what you wanted to escape by installing this in the first place.
+
+---
+
+## Units
+
+Every numeric field carries its unit in the name: `_w`, `_bpm`, `_rpm`, `_ms`, `_h`, `_min`, `_s`, `_km`, `_m`, `_c`, `_pct`, `_kj`, `_kg`. Garmin's own payloads do not (its `recoveryTime` is in minutes), which is how unit bugs happen.
 
 ---
 
