@@ -244,11 +244,26 @@ Claude calls them automatically as needed — you don't have to memorize them, b
 | `get_food_log(day, days)` | food diary (read only): foods of one day by meal with totals and goals, or daily totals for up to 31 days. Whether your account has food logging depends on Garmin |
 | `get_lifestyle_log(day, days, list_behaviors)` | lifestyle logging (alcohol, caffeine, ...) for up to 31 days, and the behaviours you can log |
 | `log_lifestyle(behavior, day, logged, amount, amounts, confirm)` | records one behaviour for one day. **Writes to your account**: preview first, writes only with `confirm=True`, reads it back. It replaces that day's entry and switches tracking on if needed; it cannot delete |
+| `omron_weight_sync(action)` | the OMRON scale bridge: `status`, `preview`, or `run` now (**writes to your account**). See [OMRON scale](#omron-scale) |
 | `inspect_raw(source, ...)` | developer tool: the raw Garmin payload (or decoded FIT messages) behind a tool, trimmed |
 | `sync_activity_history(full=False)` | downloads your whole activity history (first run) or just new activities into `export/activities.csv` (opens in Italian Excel) and `export/activities.json`; start GPS coordinates are not saved; `export/` is git-ignored |
 | `query_activity_history(sport, start, end, group_by, sort_by, limit, indoor)` | analyses the full history from that cache: per year/month/week totals (km, hours, elevation, TSS, load, avg NP/HR, best 5/20/60 min power) or the top rides by any column; refreshes itself when older than 6 h |
 | `get_performance_trend(weeks=26)` | Performance Stats history: weekly VO2max (bike/run), FTP, hill score, endurance score with first/latest/peak; today's cycling ability, heat/altitude acclimation, fitness age |
 | `get_power_curve(days=90, compare_previous=True)` | cycling power curve: best watts (and W/kg) for 5s–60min, FTP estimate from 20min, % change vs the previous period |
+
+---
+
+## OMRON scale
+
+`omron_sync.py` copies the weigh-ins of an OMRON scale from the OMRON connect cloud (European accounts) to Garmin Connect, with body fat and muscle. Run it once in a terminal, in the project folder:
+
+```powershell
+.\.venv\Scripts\python.exe omron_sync.py setup
+```
+
+It asks for your OMRON connect login (the password is not stored), shows the weigh-ins, writes the missing ones only after your yes, and can then check every hour while the PC is on. `preview`, `status` and `remove` (the scheduled task) are the other commands.
+
+Only the first weigh-in of each day after 4 am is copied, from one user of the scale. Days Garmin already has are left alone, and a jump of more than 4 kg is held back. OMRON has no public API for private use, so an app update on their side can break this. The protocol was learned from [omramin](https://github.com/bugficks/omramin).
 
 ---
 

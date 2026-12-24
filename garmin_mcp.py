@@ -4228,6 +4228,39 @@ def log_weight(weight_kg: float, day: str = "", time_local: str = "", confirm: b
 
 
 # ---------------------------------------------------------------------------
+# Tool: omron_weight_sync - the OMRON scale bridge (omron_sync.py)
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def omron_weight_sync(action: str = "status") -> dict[str, Any]:
+    """The bridge that copies OMRON scale weigh-ins to Garmin Connect.
+
+    It normally runs by itself every hour. `action`:
+      status   last run, latest OMRON weigh-in, errors. Reads local files only
+      preview  what a run would write; writes nothing
+      run      sync now. WRITES to Garmin: use it when the user asks for it
+
+    Only the first weigh-in of each day (after 4 am) goes to Garmin, so a
+    later weigh-in of the same day missing from Garmin is not an error. Days
+    in `held` jumped by more than 4 kg: ask the user, then record the right
+    value with log_weight. If `configured` is false or an error asks for a
+    login, the user runs `omron_sync.py setup` in a terminal: never ask for
+    the password in the chat.
+    """
+    import omron_sync
+
+    if action == "status":
+        return omron_sync.status()
+    if action not in ("preview", "run"):
+        return {"error": "action must be status, preview or run"}
+    client = _get_client()
+    try:
+        return omron_sync.sync(write=action == "run", client=client)
+    except Exception as e:
+        return {"error": f"{type(e).__name__}: {e}"}
+
+
+# ---------------------------------------------------------------------------
 # Tool: get_food_log - food diary, read only
 # ---------------------------------------------------------------------------
 
