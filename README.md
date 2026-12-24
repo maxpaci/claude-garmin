@@ -240,6 +240,7 @@ Claude calls them automatically as needed — you don't have to memorize them, b
 | `get_sleep_night(day)` | one night in detail: bedtime, wake time, stages, every wake-up, minutes awake in the first 30/60 min, score, overnight HR / HRV / stress, stage timeline |
 | `get_recovery_history(days=30)` | one row per day: HRV with Garmin's personal baseline band, resting HR, sleep, readiness, recovery time, body battery; also saved to `export/recovery_history.csv` |
 | `get_weight_history(days=180)` | weigh-ins, latest weight and W/kg at the current FTP |
+| `log_weight(weight_kg, day, time_local, confirm)` | records a weigh-in in Garmin Connect. **The only tool that writes to your account**: it shows a preview first, writes only with `confirm=True`, reads the value back, and cannot edit or delete |
 | `inspect_raw(source, ...)` | developer tool: the raw Garmin payload (or decoded FIT messages) behind a tool, trimmed |
 | `sync_activity_history(full=False)` | downloads your whole activity history (first run) or just new activities into `export/activities.csv` (opens in Italian Excel) and `export/activities.json`; start GPS coordinates are not saved; `export/` is git-ignored |
 | `query_activity_history(sport, start, end, group_by, sort_by, limit, indoor)` | analyses the full history from that cache: per year/month/week totals (km, hours, elevation, TSS, load, avg NP/HR, best 5/20/60 min power) or the top rides by any column; refreshes itself when older than 6 h |

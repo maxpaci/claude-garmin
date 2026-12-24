@@ -4129,6 +4129,105 @@ def get_weight_history(days: int = 180) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Tool: log_weight - the only tool that WRITES to Garmin Connect
+# ---------------------------------------------------------------------------
+
+def _weights_on(client: Any, day: str) -> list[float]:
+    """Every weigh-in (kg) Garmin holds for one day."""
+    raw = client.get_daily_weigh_ins(day)
+    entries = raw.get("dateWeightList") if isinstance(raw, dict) else None
+    kgs = [_grams_to_kg(e.get("weight")) for e in entries or [] if isinstance(e, dict)]
+    return [k for k in kgs if k is not None]
+
+
+@mcp.tool()
+def log_weight(weight_kg: float, day: str = "", time_local: str = "", confirm: bool = False) -> dict[str, Any]:
+    """Record one weigh-in in Garmin Connect. This tool WRITES to the account.
+
+    Two steps, always:
+      1. call it with confirm=False (default): nothing is written, it
+         returns a preview with the previous weight and any warning;
+      2. show the preview to the user and, only after they say yes in the
+         chat, call it again with the same values and confirm=True.
+    Use only a weight the user stated themselves; never an estimate.
+
+    Args:
+      weight_kg: 30 to 200, rounded to 0.1 kg
+      day: YYYY-MM-DD, default today; not in the future
+      time_local: HH:MM, default now (07:30 for a past day)
+
+    After writing it reads the day back: status is "recorded" only when
+    Garmin returns the new value. The same weight on the same day is not
+    written twice. It cannot edit or delete: wrong entries are removed in
+    the Garmin Connect app (Health Stats > Weight).
+    """
+    if isinstance(weight_kg, bool) or not 30 <= float(weight_kg) <= 200:
+        return {"status": "refused", "error": "weight_kg must be between 30 and 200"}
+    kg = round(float(weight_kg), 1)
+    now = datetime.now()
+    try:
+        when = date.fromisoformat(day.strip()) if day.strip() else now.date()
+        if time_local.strip():
+            clock = datetime.strptime(time_local.strip(), "%H:%M").time()
+        elif when == now.date():
+            clock = now.time()
+        else:
+            clock = datetime.strptime("07:30", "%H:%M").time()
+    except ValueError:
+        return {"status": "refused", "error": "day must be YYYY-MM-DD and time_local HH:MM"}
+    moment = datetime.combine(when, clock).replace(microsecond=0)
+    if moment > now + timedelta(minutes=5):
+        return {"status": "refused", "error": "the weigh-in is in the future"}
+
+    client = _get_client()
+    iso = when.isoformat()
+    same_day = _weights_on(client, iso)
+    entry = {"weight_kg": kg, "day": iso, "time_local": moment.strftime("%H:%M")}
+    if kg in same_day:
+        return {"status": "already_recorded", **entry, "written": False}
+
+    if not confirm:
+        earlier = {d: v for d, v in _weigh_ins(client, 365).items() if d < iso}
+        prev_day = max(earlier) if earlier else None
+        prev = earlier[prev_day] if prev_day else None
+        warnings = []
+        if same_day:
+            warnings.append(f"{iso} already has a weigh-in ({same_day} kg): this adds a second one")
+        if prev is not None and abs(kg - prev) > 3:
+            warnings.append(f"differs by {kg - prev:+.1f} kg from the previous weigh-in: check for a typo")
+        return {
+            "status": "preview", "written": False, **entry,
+            "previous_kg": prev, "previous_day": prev_day,
+            "change_kg": _round(kg - prev, 1) if prev is not None else None,
+            "warnings": warnings or None,
+            "next": "ask the user to confirm, then call again with confirm=True",
+        }
+
+    try:
+        client.add_weigh_in(kg, "kg", moment.isoformat())
+    except Exception as e:
+        # The request may have reached Garmin: look before anyone retries.
+        error = f"{type(e).__name__}: {e}"
+        try:
+            stored = kg in _weights_on(client, iso)
+        except Exception:
+            return {"status": "unknown", **entry, "error": error,
+                    "next": "do NOT retry: check the weight in the Garmin Connect app first"}
+        if not stored:
+            return {"status": "failed", "written": False, **entry, "error": error}
+    for wait_s in (0, 2, 4):
+        time.sleep(wait_s)
+        try:
+            after = _weights_on(client, iso)
+        except Exception:
+            continue
+        if kg in after:
+            return {"status": "recorded", "written": True, **entry, "weigh_ins_that_day_kg": after}
+    return {"status": "sent_not_verified", **entry,
+            "next": "Garmin accepted it but does not show it yet: check later, do NOT retry"}
+
+
+# ---------------------------------------------------------------------------
 # Tool: inspect_raw - look at what Garmin really sends
 # ---------------------------------------------------------------------------
 
