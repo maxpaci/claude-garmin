@@ -4129,7 +4129,7 @@ def get_weight_history(days: int = 180) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Tool: log_weight - the only tool that WRITES to Garmin Connect
+# Tool: log_weight - WRITES to Garmin Connect (so does log_lifestyle)
 # ---------------------------------------------------------------------------
 
 def _weights_on(client: Any, day: str) -> list[float]:
@@ -4228,6 +4228,290 @@ def log_weight(weight_kg: float, day: str = "", time_local: str = "", confirm: b
 
 
 # ---------------------------------------------------------------------------
+# Tool: get_food_log - food diary, read only
+# ---------------------------------------------------------------------------
+
+def _attempt(errors: dict[str, str], name: str, fn: Callable[[], Any]) -> Any:
+    """Run one call; keep its error text instead of losing the other calls."""
+    try:
+        return fn()
+    except Exception as e:
+        if type(e).__name__ in ("GarminConnectAuthenticationError", "GarminConnectTooManyRequestsError"):
+            raise
+        errors[name] = f"{type(e).__name__}: {e}"[:300]
+        return None
+
+
+def _food_item(item: dict[str, Any]) -> dict[str, Any]:
+    meta = item.get("foodMetaData") or {}
+    content = item.get("nutritionContent") or {}
+    return {
+        "time": item.get("mealTime"),
+        "food": meta.get("foodName") or item.get("name") or "quick add",
+        "brand": meta.get("brandName"),
+        "servings": item.get("servingQty"),
+        "nutrition_as_sent": {k: v for k, v in content.items()
+                              if v is not None and not k.lower().endswith("id")} or None,
+    }
+
+
+@mcp.tool()
+def get_food_log(day: str = "", days: int = 1) -> dict[str, Any]:
+    """Food diary kept in Garmin Connect (or synced from MyFitnessPal). Read only.
+
+    Args:
+      day: YYYY-MM-DD, default today (the last day when days > 1)
+      days: 1 = every food of that day by meal, with Garmin's totals and
+            goals; 2 to 31 = daily calorie/macro totals only
+
+    `nutrition_status` says whether food tracking is in use on the account.
+    `nutrition_as_sent` is Garmin's own figure for an item: do not multiply it
+    by `servings` without checking it against the day's totals. An empty diary
+    means nothing was logged, not that nothing was eaten. `errors` lists the
+    calls Garmin refused (the account may not have the feature).
+    """
+    try:
+        end = date.fromisoformat(day.strip()) if day.strip() else date.today()
+    except ValueError:
+        return {"error": "day must be YYYY-MM-DD"}
+    days = max(1, min(int(days), 31))
+    client = _get_client()
+    errors: dict[str, str] = {}
+    out: dict[str, Any] = {
+        "day": end.isoformat(),
+        "nutrition_status": _attempt(errors, "nutrition_status", client.get_nutrition_status),
+    }
+    if days > 1:
+        start = (end - timedelta(days=days - 1)).isoformat()
+        raw = _attempt(errors, "calorie_summary", lambda: client.get_calorie_summary(start, end.isoformat()))
+        out.update({"start": start, "summary": raw})
+    else:
+        raw = _attempt(errors, "food_log", lambda: client.get_nutrition_daily_food_log(end.isoformat()))
+        known = isinstance(raw, dict)
+        raw = raw if known else {}
+        meals, count = [], 0
+        for block in raw.get("mealDetails") or []:
+            foods = [_food_item(f) for f in block.get("loggedFoods") or [] if isinstance(f, dict)]
+            count += len(foods)
+            meal = block.get("meal") or {}
+            if foods:
+                meals.append({"meal": meal.get("mealName") or meal.get("name"), "foods": foods,
+                              "totals": {k: v for k, v in block.items() if k not in ("meal", "loggedFoods")} or None})
+        out.update({
+            "foods_logged": count if known else None,
+            "meals": meals or None,
+            "day_totals_and_goals": {k: v for k, v in raw.items() if k != "mealDetails"} or None,
+        })
+    out["errors"] = errors or None
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Tools: lifestyle logging (alcohol, caffeine, ...) - read, and WRITE
+# ---------------------------------------------------------------------------
+
+def _behaviors(client: Any, day: str) -> list[dict[str, Any]]:
+    raw = client.get_lifestyle_behaviors(day)
+    return [b for b in raw or [] if isinstance(b, dict) and b.get("behaviourId") is not None]
+
+
+def _lifestyle_entries(raw: Any) -> dict[int, dict[str, Any]]:
+    """Logged behaviours of one day by id, wherever Garmin nests them."""
+    found: dict[int, dict[str, Any]] = {}
+    stack = [raw]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            bid = node.get("behaviourId", node.get("behaviorId"))
+            if bid is not None and node.get("logStatus"):
+                found[bid] = node
+            else:
+                stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    return found
+
+
+def _entry_value(entry: dict[str, Any] | None, behavior: dict[str, Any]) -> dict[str, Any] | None:
+    """{"logged": bool, "amount": n or {sub-type: n}} for one logged behaviour."""
+    if not entry:
+        return None
+    names = {s.get("subTypeId"): _sub_name(s) for s in behavior.get("subTypes") or []}
+    amount: Any = None
+    for d in entry.get("details") or []:
+        if not isinstance(d, dict) or not d.get("amount"):
+            continue
+        if d.get("subTypeId") is None:
+            amount = int(d["amount"])
+        else:
+            amount = amount if isinstance(amount, dict) else {}
+            amount[names.get(d["subTypeId"]) or str(d["subTypeId"])] = int(d["amount"])
+    return {"logged": str(entry["logStatus"]).upper() == "YES", "amount": amount}
+
+
+def _sub_name(sub: dict[str, Any]) -> str:
+    return str(sub.get("name") or sub.get("subTypeName") or sub.get("subTypeId"))
+
+
+def _describe_behavior(b: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "name": b.get("name"), "category": b.get("category"),
+        "takes": "amount" if b.get("measurementType") == "QUANTITY" else "yes/no",
+        "sub_types": [_sub_name(s) for s in b.get("subTypes") or []] or None,
+        "tracked": bool(b.get("tracked")),
+    }
+
+
+@mcp.tool()
+def get_lifestyle_log(day: str = "", days: int = 1, list_behaviors: bool = False) -> dict[str, Any]:
+    """Lifestyle logging of Garmin Connect: alcohol, caffeine, late meals... Read only.
+
+    Args:
+      day: YYYY-MM-DD, default today (the last day when days > 1)
+      days: 1 to 31, one request per day
+      list_behaviors: also list every behaviour that can be logged, with its
+        sub-types; use it before log_lifestyle
+
+    A day without an entry means "not logged", never "no". Compare with
+    get_recovery_history: an evening's entry affects the NEXT day's HRV row.
+    """
+    try:
+        end = date.fromisoformat(day.strip()) if day.strip() else date.today()
+    except ValueError:
+        return {"error": "day must be YYYY-MM-DD"}
+    days = max(1, min(int(days), 31))
+    client = _get_client()
+    behaviors = _behaviors(client, end.isoformat())
+    by_id = {b["behaviourId"]: b for b in behaviors}
+    errors: dict[str, str] = {}
+    rows = []
+    for i in range(days):
+        iso = (end - timedelta(days=i)).isoformat()
+        raw = _attempt(errors, iso, lambda: client.get_lifestyle_logging_data(iso))
+        for bid, entry in _lifestyle_entries(raw).items():
+            b = by_id.get(bid, {})
+            rows.append({"day": iso, "name": b.get("name") or entry.get("name") or bid, **_entry_value(entry, b)})
+    return {
+        "start": (end - timedelta(days=days - 1)).isoformat(), "end": end.isoformat(),
+        "entries": rows or None,
+        "tracked": [b.get("name") for b in behaviors if b.get("tracked")] or None,
+        "behaviors": [_describe_behavior(b) for b in behaviors] if list_behaviors else None,
+        "errors": errors or None,
+    }
+
+
+@mcp.tool()
+def log_lifestyle(behavior: str, day: str = "", logged: bool = True, amount: int = 0,
+                  amounts: dict[str, int] | None = None, confirm: bool = False) -> dict[str, Any]:
+    """Record one lifestyle behaviour for one day. This tool WRITES to the account.
+
+    Two steps, always:
+      1. call it with confirm=False (default): nothing is written, it returns
+         a preview;
+      2. show the preview to the user and, only after they say yes in the
+         chat, call it again with the same values and confirm=True.
+    Use only what the user stated themselves; never guess amounts.
+
+    Args:
+      behavior: name as listed by get_lifestyle_log(list_behaviors=True)
+      day: YYYY-MM-DD, default today. "Yesterday evening" is yesterday's date
+      logged: True = yes, False = an explicit no
+      amount: 1 to 25, for a behaviour that takes an amount without sub-types
+      amounts: {sub-type name: 1 to 25}, e.g. for alcohol or caffeine
+
+    The new entry REPLACES the one already on that day: to add a drink, pass
+    the new total. Garmin only shows behaviours that are tracked, so an
+    untracked one is also switched on (the preview says so). It cannot delete.
+    """
+    try:
+        when = date.fromisoformat(day.strip()) if day.strip() else date.today()
+    except ValueError:
+        return {"status": "refused", "error": "day must be YYYY-MM-DD"}
+    if when > date.today():
+        return {"status": "refused", "error": "the day is in the future"}
+    given = dict(amounts or {})
+    if amount and given:
+        return {"status": "refused", "error": "pass amount or amounts, not both"}
+    if not logged and (amount or given):
+        return {"status": "refused", "error": "a 'no' cannot have an amount"}
+    for v in [amount, *given.values()] if amount else given.values():
+        if isinstance(v, bool) or not isinstance(v, int) or not 1 <= v <= 25:
+            return {"status": "refused", "error": "amounts must be whole numbers from 1 to 25"}
+
+    client = _get_client()
+    iso = when.isoformat()
+    behaviors = _behaviors(client, iso)
+    wanted = behavior.strip().casefold()
+    matches = [b for b in behaviors if str(b.get("name") or "").casefold() == wanted]
+    if len(matches) != 1:
+        return {"status": "refused", "error": "no single behaviour has that name",
+                "available": [_describe_behavior(b) for b in behaviors]}
+    b = matches[0]
+    bid = b["behaviourId"]
+    subs = {_sub_name(s).casefold(): s for s in b.get("subTypes") or []}
+    if (amount or given) and b.get("measurementType") != "QUANTITY":
+        return {"status": "refused", "error": f"{b.get('name')} is yes/no: it takes no amount"}
+    if amount and subs:
+        return {"status": "refused", "error": "use amounts with a sub-type", "sub_types": [_sub_name(s) for s in subs.values()]}
+    if any(k.strip().casefold() not in subs for k in given):
+        return {"status": "refused", "error": "unknown sub-type", "sub_types": [_sub_name(s) for s in subs.values()] or None}
+    chosen = {subs[k.strip().casefold()]["subTypeId"]: v for k, v in given.items()}
+    if len(chosen) != len(given):
+        return {"status": "refused", "error": "a sub-type is given twice"}
+
+    names = {s["subTypeId"]: _sub_name(s) for s in subs.values()}
+    target = {"logged": logged, "amount": amount or {names[i]: v for i, v in chosen.items()} or None}
+    entry = {"behavior": b.get("name"), "day": iso, **target}
+    current = _entry_value(_lifestyle_entries(client.get_lifestyle_logging_data(iso)).get(bid), b)
+    if current == target:
+        return {"status": "already_recorded", "written": False, **entry}
+    tracked = bool(b.get("tracked"))
+    if not confirm:
+        warnings = []
+        if current:
+            warnings.append("replaces the entry already on that day: it does not add to it")
+        if not tracked:
+            warnings.append(f"{b.get('name')} is not tracked: confirming also switches its tracking on")
+        if logged and b.get("measurementType") == "QUANTITY" and target["amount"] is None:
+            warnings.append("no amount given: it is recorded as a plain yes")
+        return {"status": "preview", "written": False, **entry, "current_entry": current,
+                "warnings": warnings or None,
+                "next": "ask the user to confirm, then call again with confirm=True"}
+
+    if not tracked:
+        # The request replaces the whole list, so keep all that is tracked now.
+        # Today's list counts too: it can be longer than a past day's.
+        keep = [x["behaviourId"] for x in behaviors if x.get("tracked")]
+        if when != date.today():
+            keep += [x["behaviourId"] for x in _behaviors(client, _today_iso()) if x.get("tracked")]
+        try:
+            client.set_tracked_lifestyle_behaviors(list(dict.fromkeys([*keep, bid])), iso)
+        except Exception as e:
+            return {"status": "failed", "written": False, **entry,
+                    "error": f"could not switch tracking on: {type(e).__name__}: {e}"}
+    error = None
+    try:
+        client.log_lifestyle_behavior(bid, iso, logged=logged, amount=amount or None, sub_type_amounts=chosen or None)
+    except Exception as e:
+        error = f"{type(e).__name__}: {e}"  # it may still have arrived: look
+    seen = False
+    for wait_s in (0, 2, 4):
+        time.sleep(wait_s)
+        try:
+            after = _entry_value(_lifestyle_entries(client.get_lifestyle_logging_data(iso)).get(bid), b)
+        except Exception:
+            continue
+        seen = True
+        if after == target:
+            return {"status": "recorded", "written": True, **entry, "tracking_switched_on": not tracked}
+    if error:
+        return {"status": "failed" if seen else "unknown", **entry, "error": error,
+                "next": "check the day in the Garmin Connect app before trying again"}
+    return {"status": "sent_not_verified", **entry,
+            "next": "Garmin accepted it but does not show it as sent: check the Garmin Connect app"}
+
+
+# ---------------------------------------------------------------------------
 # Tool: inspect_raw - look at what Garmin really sends
 # ---------------------------------------------------------------------------
 
@@ -4258,6 +4542,8 @@ def inspect_raw(source: str, activity_id: int = 0, day: str = "", path: str = ""
       activity, activity_splits, activity_details, activity_gear,
       activity_list (latest 3), gear_list, sleep, hrv, readiness,
       training_status, user_summary, body_battery, weigh_ins,
+      nutrition_status, food_log, calorie_summary, lifestyle_log,
+      lifestyle_behaviors,
       user_profile, devices, gear_activities, fit (decoded FIT messages
       of an activity).
     `path` drills into the payload with dots (e.g. "summaryDTO", or for
@@ -4281,6 +4567,11 @@ def inspect_raw(source: str, activity_id: int = 0, day: str = "", path: str = ""
         "user_summary": lambda: client.get_user_summary(day),
         "body_battery": lambda: client.get_body_battery(day, day),
         "weigh_ins": lambda: client.get_weigh_ins(week_ago, day),
+        "nutrition_status": lambda: client.get_nutrition_status(),
+        "food_log": lambda: client.get_nutrition_daily_food_log(day),
+        "calorie_summary": lambda: client.get_calorie_summary(week_ago, day),
+        "lifestyle_log": lambda: client.get_lifestyle_logging_data(day),
+        "lifestyle_behaviors": lambda: client.get_lifestyle_behaviors(day),
         "user_profile": lambda: client.get_user_profile(),
         "devices": lambda: client.get_devices(),
         "gear_activities": lambda: [
