@@ -263,7 +263,7 @@ Claude calls them automatically as needed — you don't have to memorize them, b
 
 It asks for your OMRON connect login (the password is not stored), shows the weigh-ins, writes the missing ones only after your yes, and can then check every hour while the PC is on. `preview`, `status` and `remove` (the scheduled task) are the other commands.
 
-Only the first weigh-in of each day after 4 am is copied, from one user of the scale. Days Garmin already has are left alone, and a jump of more than 4 kg is held back. OMRON has no public API for private use, so an app update on their side can break this. The protocol was learned from [omramin](https://github.com/bugficks/omramin).
+Every weigh-in is copied with its own time, from one user of the scale and from `FIRST_DAY` (24 December 2026) on. One that Garmin already shows, or that was sent before, is left alone, and a jump of more than 4 kg is held back. With several weigh-ins in a day Garmin's graph uses the last one, while `get_weight_history` uses the first after 4 am. OMRON has no public API for private use, so an app update on their side can break this. The protocol was learned from [omramin](https://github.com/bugficks/omramin).
 
 ---
 

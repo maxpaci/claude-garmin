@@ -14,9 +14,10 @@ app, so an OMRON update can break it. The protocol was learned from the
 omramin project (https://github.com/bugficks/omramin); no code was copied.
 
 Rules, chosen so that an unattended run cannot make a mess:
-  * one weigh-in per day, the first after 4 in the morning, however many there
-    are: only weights taken at the same time of day compare; a day Garmin
-    already has is left alone
+  * every weigh-in goes to Garmin with its own time, and only once: one that
+    Garmin already shows (same weight, same minute) or that was sent before is
+    left alone, even if it was later deleted in Garmin
+  * nothing before FIRST_DAY is ever sent
   * only one user of the scale; manual OMRON entries are ignored
   * a jump of more than MAX_JUMP_KG is held back, not written
   * the OMRON password is never stored, only the renewable token
@@ -54,7 +55,8 @@ EU_SERVERS = ("https://vlt-mobile-api.prd.eu.ohiomron.eu/prd", "https://oi-api.o
 APP = "OCM"
 USER_AGENT = "OMRON connect/8.2.1 (com.omronhealthcare.omronconnect; build:24; iOS 18.7.2) Alamofire/5.9.1"
 MAX_JUMP_KG = 4.0
-DAY_STARTS = "04:00"
+FIRST_DAY = "2026-12-24"        # older weigh-ins stay out of Garmin
+SAME_WEIGH_IN_S = 60            # Garmin may drop the seconds
 RUN_DAYS = 30
 
 
@@ -227,34 +229,39 @@ def omron_weigh_ins(server: str, access: str, days: int) -> list[dict[str, Any]]
 # Plan and write
 # ---------------------------------------------------------------------------
 
-def _counts(r: dict[str, Any]) -> bool:
-    return r["time"][11:16] >= DAY_STARTS
+def _ms(r: dict[str, Any]) -> int:
+    return int(datetime.fromisoformat(r["time"]).timestamp() * 1000)
 
 
-def make_plan(rows: list[dict[str, Any]], garmin: dict[str, float], user: int | None) -> dict[str, Any]:
-    """Decide what to write. `garmin` is {day: kg} already in Garmin Connect."""
+def _in_garmin(r: dict[str, Any], garmin: list[tuple[int, float]]) -> bool:
+    """Same weight at the same time. The Android app uses the same rule."""
+    return any(abs(ms - _ms(r)) < SAME_WEIGH_IN_S * 1000 and abs(kg - r["kg"]) < 0.05 for ms, kg in garmin)
+
+
+def make_plan(rows: list[dict[str, Any]], garmin: list[tuple[int, float]], user: int | None,
+              settled: set[str] | None = None) -> dict[str, Any]:
+    """Decide what to write. `garmin` is [(UTC ms, kg)] already in Garmin
+    Connect, `settled` the times of weigh-ins dealt with by earlier runs."""
     users = sorted({r["user"] for r in rows})
     if user is None:
         if len(users) > 1:
             return {"write": [], "held": [], "present": 0, "users": users, "need_user": True}
         user = users[0] if users else None
-    first: dict[str, dict[str, Any]] = {}
-    for r in rows:
-        if r["user"] == user and _counts(r):
-            first.setdefault(r["day"], r)
-    known = dict(garmin)
+    known = list(garmin)
     write, held, present = [], [], 0
-    for day in sorted(first):
-        r = first[day]
-        if day in garmin:
+    for r in sorted(rows, key=_ms):
+        if r["user"] != user or r["day"] < FIRST_DAY or r["time"] in (settled or ()):
+            continue
+        if _in_garmin(r, known):
             present += 1
             continue
-        near = min(known, key=lambda d: abs((date.fromisoformat(d) - date.fromisoformat(day)).days), default=None)
-        if near and abs(r["kg"] - known[near]) > MAX_JUMP_KG:
-            held.append({**r, "why": f"{r['kg'] - known[near]:+.1f} kg rispetto al {near}"})
+        near = min(known, key=lambda k: abs(k[0] - _ms(r)), default=None)
+        if near and abs(r["kg"] - near[1]) > MAX_JUMP_KG:
+            day = datetime.fromtimestamp(near[0] / 1000).date().isoformat()
+            held.append({**r, "why": f"{r['kg'] - near[1]:+.1f} kg rispetto al {day}"})
             continue
         write.append(r)
-        known[day] = r["kg"]
+        known.append((_ms(r), r["kg"]))
     return {"write": write, "held": held, "present": present, "users": users, "need_user": False}
 
 
@@ -266,25 +273,23 @@ def _garmin(interactive: bool = False) -> Any:
     return garmin_mcp._login_with_recovery(allow_interactive_mfa=interactive)
 
 
-def _garmin_days(client: Any, days: int) -> dict[str, float]:
-    """{day: kg}. Unlike the read tools, any error stops the sync: an empty
-    answer taken for "nothing recorded" would write duplicates."""
+def _garmin_weights(client: Any, days: int) -> list[tuple[int, float]]:
+    """[(UTC ms, kg)]. Unlike the read tools, any error stops the sync: an
+    empty answer taken for "nothing recorded" would write duplicates."""
     import garmin_mcp
 
     start = date.today() - timedelta(days=days + 60)       # older ones: reference for jumps
     raw = client.get_weigh_ins(start.isoformat(), date.today().isoformat())
-    if not isinstance(raw, dict) or "dailyWeightSummaries" not in raw:
+    if not isinstance(raw, dict) or not isinstance(raw.get("dailyWeightSummaries"), list):
         raise RuntimeError("elenco pesi di Garmin non leggibile")
-    series = garmin_mcp._collect_series(raw, ("weight",))
-    return {d: kg for d, v in series.items() if (kg := garmin_mcp._grams_to_kg(v))}
+    entries = garmin_mcp._weight_entries(raw)
+    expected = sum(d.get("numOfWeightEntries") or 0 for d in raw["dailyWeightSummaries"])
+    if len(entries) < expected or any(not e["utc_ms"] for e in entries):
+        raise RuntimeError("elenco pesi di Garmin incompleto")
+    return [(e["utc_ms"], e["kg"]) for e in entries]
 
 
-def _write(client: Any, r: dict[str, Any]) -> bool:
-    """Write one weigh-in; True once Garmin shows it."""
-    import garmin_mcp
-
-    if garmin_mcp._weights_on(client, r["day"]):
-        return True                                         # arrived meanwhile
+def _send(client: Any, r: dict[str, Any]) -> None:
     try:
         client.add_body_composition(
             timestamp=r["time"], weight=r["kg"], percent_fat=r["fat_pct"],
@@ -294,20 +299,26 @@ def _write(client: Any, r: dict[str, Any]) -> bool:
         if type(e).__name__ != "GarminConnectConsentRequiredError":
             raise
         # File uploads not allowed on this account: the plain weight still is.
-        client.add_weigh_in(r["kg"], "kg", datetime.fromisoformat(r["time"]).replace(tzinfo=None).isoformat())
+        client.add_weigh_in(r["kg"], "kg", r["time"])
+
+
+def _apply(client: Any, plan: dict[str, Any], days: int) -> dict[str, Any]:
+    """Send the planned weigh-ins, then wait until Garmin shows them."""
+    pending = list(plan["write"])
+    for r in pending:
+        _send(client, r)
     for wait_s in (1, 3, 6, 10):
+        if not pending:
+            break
         time.sleep(wait_s)
-        if garmin_mcp._weights_on(client, r["day"]):
-            return True
-    return False
+        shown = _garmin_weights(client, days)
+        pending = [r for r in pending if not _in_garmin(r, shown)]
 
+    def brief(rows: list[dict[str, Any]], *more: str) -> list[dict[str, Any]]:
+        return [{k: r[k] for k in ("day", "time", "kg", *more)} for r in rows]
 
-def _apply(client: Any, plan: dict[str, Any]) -> dict[str, Any]:
-    done, pending = [], []
-    for r in plan["write"]:
-        (done if _write(client, r) else pending).append({"day": r["day"], "kg": r["kg"]})
-    return {"written": done, "not_visible_yet": pending,
-            "held": [{"day": h["day"], "kg": h["kg"], "why": h["why"]} for h in plan["held"]]}
+    return {"written": brief([r for r in plan["write"] if r not in pending]),
+            "not_visible_yet": brief(pending), "held": brief(plan["held"], "why")}
 
 
 def _record(**fields: Any) -> dict[str, Any]:
@@ -319,7 +330,7 @@ def _record(**fields: Any) -> dict[str, Any]:
 
 
 def sync(days: int = RUN_DAYS, write: bool = True, client: Any = None) -> dict[str, Any]:
-    """One full pass. Garmin is contacted only when OMRON has a new day."""
+    """One full pass. Garmin is contacted only when OMRON has a new weigh-in."""
     state = _load(STATE)
     if write and client is None and (state.get("retry_after") or "") > datetime.now().isoformat():
         return {**state, "skipped": "in pausa dopo un errore"}
@@ -330,19 +341,21 @@ def sync(days: int = RUN_DAYS, write: bool = True, client: Any = None) -> dict[s
             mine = [r for r in rows if cfg.get("user") in (None, r["user"])]
             latest = {k: mine[-1][k] for k in ("day", "time", "kg", "fat_pct")} if mine else state.get("latest")
             settled = set(state.get("settled") or [])
-            if write and client is None and all(r["day"] in settled for r in mine if _counts(r)):
+            if write and client is None and all(r["time"] in settled for r in mine if r["day"] >= FIRST_DAY):
                 return _record(latest=latest, written=[])
             client = client or _garmin()
-            plan = make_plan(rows, _garmin_days(client, days), cfg.get("user"))
+            plan = make_plan(rows, _garmin_weights(client, days), cfg.get("user"), settled)
             if plan["need_user"]:
                 raise OmronError("la bilancia ha piu' utenti: esegui 'setup' e scegli il tuo", auth=True)
             if not write:
                 return {"would_write": plan["write"], "held": plan["held"], "already_in_garmin": plan["present"]}
-            result = _apply(client, plan)
-            open_days = {r["day"] for r in result["not_visible_yet"]}
-            oldest = (date.today() - timedelta(days=days)).isoformat()
-            settled |= {r["day"] for r in mine if _counts(r) and r["day"] not in open_days}
-            return _record(latest=latest, settled=sorted(d for d in settled if d >= oldest), **result)
+            result = _apply(client, plan, days)
+            # Sent is sent, visible or not: a second try would write it twice.
+            settled |= {r["time"] for r in mine if r["day"] >= FIRST_DAY}
+            oldest = (date.today() - timedelta(days=days + 1)).isoformat()
+            # Not retried, so keep showing them.
+            result["held"] = [h for h in state.get("held") or [] if h["day"] >= oldest] + result["held"]
+            return _record(latest=latest, settled=sorted(t for t in settled if len(t) > 10 and t >= oldest), **result)
     except Exception as e:
         if not write:
             raise
@@ -448,20 +461,20 @@ def setup() -> int:
 
     print("\n3/4  Confronto con Garmin (accesso con le credenziali gia' salvate)...")
     client = _garmin(interactive=True)
-    plan = make_plan(rows, _garmin_days(client, 90), cfg["user"])
+    plan = make_plan(rows, _garmin_weights(client, 90), cfg["user"], set(_load(STATE).get("settled") or []))
     for h in plan["held"]:
         print(f"{_line(h)}   NON scritta: {h['why']}")
     if plan["write"]:
-        print(f"Mancano su Garmin {len(plan['write'])} pesate (la prima di ogni giorno):")
+        print(f"Mancano su Garmin {len(plan['write'])} pesate:")
         for r in plan["write"]:
             print(_line(r))
         if not _yes("Le scrivo su Garmin?"):
             print("Non ho scritto nulla e non ho attivato l'automatismo.")
             return 0
-        result = _apply(client, plan)
+        result = _apply(client, plan, 90)
         print(f"Scritte e verificate: {len(result['written'])}")
         if result["not_visible_yet"]:
-            print(f"Inviate ma non ancora visibili: {[r['day'] for r in result['not_visible_yet']]}")
+            print(f"Inviate ma non ancora visibili: {[r['time'] for r in result['not_visible_yet']]}")
     else:
         print("Garmin ha gia' tutto.")
 

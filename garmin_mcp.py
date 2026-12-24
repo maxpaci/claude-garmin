@@ -29,7 +29,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable
 
 # Light startup imports only: mcp + dotenv (~10 MB).
@@ -4061,8 +4061,36 @@ def _grams_to_kg(v: Any) -> float | None:
     return _round(v / 1000 if v > 500 else v, 1)      # Garmin stores grams
 
 
+def _weight_entries(raw: Any) -> list[dict[str, Any]]:
+    """Every single weigh-in of a get_weigh_ins answer, oldest first."""
+    out = []
+    for summary in (raw.get("dailyWeightSummaries") if isinstance(raw, dict) else None) or []:
+        for e in summary.get("allWeightMetrics") or []:
+            kg = _grams_to_kg(e.get("weight"))
+            if not kg:
+                continue
+            local = e.get("date")       # local clock time, stored as if it were UTC
+            out.append({
+                "day": e.get("calendarDate") or summary.get("summaryDate"),
+                "time": datetime.fromtimestamp(local / 1000, timezone.utc).strftime("%H:%M")
+                if isinstance(local, (int, float)) else None,
+                "kg": kg, "utc_ms": e.get("timestampGMT"),
+            })
+    return sorted(out, key=lambda e: (e["day"] or "", e["utc_ms"] or 0))
+
+
+def _morning_weights(entries: list[dict[str, Any]]) -> dict[str, float]:
+    """{date: kg}, the first weigh-in of each day from 4 am on (else the first):
+    a weight taken after a ride or a meal would blur the trend."""
+    out: dict[str, float] = {}
+    for e in sorted(entries, key=lambda e: (e["time"] or "") < "04:00"):
+        if e["day"]:
+            out.setdefault(e["day"], e["kg"])
+    return out
+
+
 def _weigh_ins(client: Any, days: int) -> dict[str, float]:
-    """{date: kg} from Garmin's weigh-in endpoints (manual entries and scales)."""
+    """{date: kg} from Garmin's weigh-in endpoints, one weight per day."""
     end = date.today()
     start = end - timedelta(days=days)
     out: dict[str, float] = {}
@@ -4071,6 +4099,9 @@ def _weigh_ins(client: Any, days: int) -> dict[str, float]:
         if fn is None:
             continue
         raw = _safe(lambda f=fn: f(start.isoformat(), end.isoformat()))
+        out = {d: kg for d, kg in _morning_weights(_weight_entries(raw)).items() if 30 < kg < 200}
+        if out:
+            break
         for d, v in _collect_series(raw, ("weight",)).items():
             kg = _grams_to_kg(v)
             if kg and 30 < kg < 200:
@@ -4098,13 +4129,20 @@ def get_weight_history(days: int = 180) -> dict[str, Any]:
 
     Reads Garmin Connect weigh-ins (typed in the app or from a Garmin
     scale); with none in the period it falls back to the weight set in the
-    user profile. Returns latest_kg with its date and source, the list of
+    user profile. A day with several weigh-ins counts with its first one
+    from 4 am on, so the trend compares like with like; Garmin's own graph
+    uses the last one. `several_per_day` lists them all. Returns latest_kg with its date and source, the list of
     weigh-ins, min / max / change over the period, and W/kg at the current
     FTP. Use for W/kg and to follow a weight target.
     """
     days = max(7, min(int(days), 730))
     client = _get_client()
     series = _weigh_ins(client, days)
+    recent = _safe(lambda: client.get_weigh_ins(
+        (date.today() - timedelta(days=min(days, 30))).isoformat(), date.today().isoformat()))
+    by_day: dict[str, list[dict[str, Any]]] = {}
+    for e in _weight_entries(recent):
+        by_day.setdefault(e["day"], []).append({"time": e["time"], "kg": e["kg"]})
     latest, latest_date, source = _current_weight_kg(client)
     ftp_raw = _safe(lambda: client.get_cycling_ftp())
     if isinstance(ftp_raw, list) and ftp_raw:
@@ -4123,6 +4161,7 @@ def get_weight_history(days: int = 180) -> dict[str, Any]:
         "max_kg": max(series.values()) if series else None,
         "change_kg": _round(items[-1][1] - items[0][1], 1) if len(items) > 1 else None,
         "weigh_ins": [{"date": d, "kg": kg} for d, kg in items][-120:] or None,
+        "several_per_day": {d: v for d, v in by_day.items() if len(v) > 1} or None,     # last 30 days
         "note": None if series else "no weigh-ins in this period: add your weight in Garmin Connect "
                                     "(Health Stats > Weight) to get a real series",
     }
@@ -4240,10 +4279,10 @@ def omron_weight_sync(action: str = "status") -> dict[str, Any]:
       preview  what a run would write; writes nothing
       run      sync now. WRITES to Garmin: use it when the user asks for it
 
-    Only the first weigh-in of each day (after 4 am) goes to Garmin, so a
-    later weigh-in of the same day missing from Garmin is not an error. Days
-    in `held` jumped by more than 4 kg: ask the user, then record the right
-    value with log_weight. If `configured` is false or an error asks for a
+    Every weigh-in from 24 Dec 2026 on goes to Garmin with its own time,
+    each one once; one deleted in Garmin is not sent again. Weigh-ins in
+    `held` jumped by more than 4 kg and are not retried: ask the user, then
+    record the right value with log_weight. If `configured` is false or an error asks for a
     login, the user runs `omron_sync.py setup` in a terminal: never ask for
     the password in the chat.
     """
